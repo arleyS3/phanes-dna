@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"strings"
@@ -451,6 +451,7 @@ func calculateFileHash(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hash := sha256.Sum256(content)
-	return hex.EncodeToString(hash[:]), nil
+	h := fnv.New64a()
+	_, _ = h.Write(content)
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
