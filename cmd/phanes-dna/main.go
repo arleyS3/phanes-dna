@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
@@ -154,15 +156,30 @@ func runAnalyze(st *store.Store) {
 
 	ctx := context.Background()
 	projName := filepath.Base(absPath)
-	projID, err := st.InsertProject(ctx, &dna.Project{
-		Name:       projName,
-		RootPath:   absPath,
-		DetectedAt: time.Now(),
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to insert project: %v\n", err)
-		os.Exit(1)
+	var projID int64
+
+	existingProj, err := st.GetProjectByPath(ctx, absPath)
+	if err == nil && existingProj != nil {
+		projID = existingProj.ID
+		_ = st.UpdateProjectTimestamp(ctx, projID, time.Now())
+	} else {
+		projID, err = st.InsertProject(ctx, &dna.Project{
+			Name:       projName,
+			RootPath:   absPath,
+			DetectedAt: time.Now(),
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to insert project: %v\n", err)
+			os.Exit(1)
+		}
 	}
+
+	indexedFiles, err := st.GetIndexedFilesMap(ctx, projID)
+	if err != nil {
+		indexedFiles = make(map[string]store.IndexedFileRecord)
+	}
+
+	visitedFiles := make(map[string]bool)
 
 	fmt.Printf("🔍 Analyzing multi-stack project '%s' at %s...\n", projName, absPath)
 	registry := analyzer.NewRegistry()
@@ -179,12 +196,34 @@ func runAnalyze(st *store.Store) {
 		}
 
 		rel, _ := filepath.Rel(absPath, path)
+		visitedFiles[rel] = true
+
+		// Calculate file hash for incremental indexing check
+		currentHash, err := calculateFileHash(path)
+		if err != nil {
+			fmt.Printf("  ⚠️ Failed to calculate hash for %s: %v\n", rel, err)
+			return nil
+		}
+
+		if record, exists := indexedFiles[rel]; exists {
+			if record.Hash == currentHash {
+				// Hash matches, skip file re-indexing
+				return nil
+			}
+			// Hash changed, remove old file info before inserting updated one
+			if err := st.DeleteSourceFile(ctx, record.ID); err != nil {
+				fmt.Printf("  ⚠️ Failed to delete old record for %s: %v\n", rel, err)
+				return nil
+			}
+		}
+
 		sf, err := anal.AnalyzeFile(path)
 		if err != nil {
 			fmt.Printf("  ⚠️ Failed to parse %s: %v\n", rel, err)
 			return nil
 		}
 		sf.Path = rel
+		sf.Hash = currentHash
 
 		fileID, err := st.InsertSourceFile(ctx, projID, sf)
 		if err != nil {
@@ -213,6 +252,20 @@ func runAnalyze(st *store.Store) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Analysis failed: %v\n", err)
 		os.Exit(1)
+	}
+
+	// Clean up files deleted on disk
+	for relPath, record := range indexedFiles {
+		if !visitedFiles[relPath] {
+			fmt.Printf("🗑️ File deleted on disk, removing from database: %s\n", relPath)
+			_ = st.DeleteSourceFile(ctx, record.ID)
+		}
+	}
+
+	// Resolve the real AST symbol call-graph dependency edges
+	fmt.Println("🔗 Building architectural dependency call-graph...")
+	if err := st.ResolveDependencies(ctx, projID); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: Failed to resolve symbol dependencies: %v\n", err)
 	}
 
 	fmt.Printf("✅ Analysis complete. Indexed %d multi-stack source files into project ID %d.\n", filesCount, projID)
@@ -422,4 +475,13 @@ func runGraph(st *store.Store) {
 	}
 
 	fmt.Printf("✅ Mapa de arquitectura autogenerado con éxito en '%s'.\n", outPath)
+}
+
+func calculateFileHash(path string) (string, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256(content)
+	return hex.EncodeToString(hash[:]), nil
 }

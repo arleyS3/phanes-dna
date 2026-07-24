@@ -143,8 +143,8 @@ func (s *Store) InsertSourceFile(ctx context.Context, projectID int64, sf *dna.S
 		layer = sf.Layers[0]
 	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO source_files(project_id, rel_path, package_path, layer) VALUES(?, ?, ?, ?)`,
-		projectID, sf.Path, "", layer)
+		`INSERT INTO source_files(project_id, rel_path, content_hash, package_path, layer) VALUES(?, ?, ?, ?, ?)`,
+		projectID, sf.Path, sf.Hash, "", layer)
 	if err != nil {
 		return 0, fmt.Errorf("insert source_file: %w", err)
 	}
@@ -176,6 +176,240 @@ func (s *Store) GetSourceFilesByProject(ctx context.Context, projectID int64) ([
 		})
 	}
 	return files, rows.Err()
+}
+
+// DeleteSourceFile deletes a source file by ID.
+func (s *Store) DeleteSourceFile(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM source_files WHERE id = ?", id)
+	return err
+}
+
+// UpdateProjectTimestamp updates the analyzed_at timestamp for a project.
+func (s *Store) UpdateProjectTimestamp(ctx context.Context, projectID int64, t time.Time) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE projects SET analyzed_at = ? WHERE id = ?",
+		t.UTC().Format(time.RFC3339), projectID)
+	return err
+}
+
+type IndexedFileRecord struct {
+	ID   int64
+	Hash string
+}
+
+// GetIndexedFilesMap returns a map of relative file path to IndexedFileRecord.
+func (s *Store) GetIndexedFilesMap(ctx context.Context, projectID int64) (map[string]IndexedFileRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, rel_path, content_hash FROM source_files WHERE project_id = ?`, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("query indexed files: %w", err)
+	}
+	defer rows.Close()
+
+	res := make(map[string]IndexedFileRecord)
+	for rows.Next() {
+		var id int64
+		var relPath, hash string
+		if err := rows.Scan(&id, &relPath, &hash); err != nil {
+			return nil, err
+		}
+		res[relPath] = IndexedFileRecord{ID: id, Hash: hash}
+	}
+	return res, rows.Err()
+}
+
+// ResolveDependencies parses symbol references across files and stores them in the dependencies table.
+func (s *Store) ResolveDependencies(ctx context.Context, projectID int64) error {
+	// 1. Get project root path
+	var rootPath string
+	err := s.db.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id = ?", projectID).Scan(&rootPath)
+	if err != nil {
+		return fmt.Errorf("get project root for dependencies: %w", err)
+	}
+
+	// 2. Clear existing dependencies for this project
+	_, err = s.db.ExecContext(ctx, `
+		DELETE FROM dependencies 
+		WHERE src_node_id IN (
+			SELECT id FROM ast_nodes WHERE file_id IN (
+				SELECT id FROM source_files WHERE project_id = ?
+			)
+		)`, projectID)
+	if err != nil {
+		return fmt.Errorf("clear dependencies: %w", err)
+	}
+
+	// 3. Query all source files for the project
+	type fileRecord struct {
+		id      int64
+		relPath string
+	}
+	rowsFiles, err := s.db.QueryContext(ctx, "SELECT id, rel_path FROM source_files WHERE project_id = ?", projectID)
+	if err != nil {
+		return fmt.Errorf("query files for dependencies: %w", err)
+	}
+	defer rowsFiles.Close()
+
+	var files []fileRecord
+	for rowsFiles.Next() {
+		var f fileRecord
+		if err := rowsFiles.Scan(&f.id, &f.relPath); err == nil {
+			files = append(files, f)
+		}
+	}
+	rowsFiles.Close()
+
+	// 4. Cache file lines and load their AST nodes sorted descending by start_line
+	type dbASTNode struct {
+		id        int64
+		nodeType  string
+		name      string
+		startLine int
+	}
+
+	type fileCache struct {
+		id    int64
+		lines []string
+		nodes []dbASTNode
+	}
+
+	caches := make(map[int64]*fileCache)
+
+	for _, f := range files {
+		fullPath := filepath.Join(rootPath, f.relPath)
+		content, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue // skip unreadable files
+		}
+		lines := strings.Split(string(content), "\n")
+
+		// Query AST nodes for this file
+		rowsNodes, err := s.db.QueryContext(ctx, 
+			"SELECT id, node_type, name, start_line FROM ast_nodes WHERE file_id = ? ORDER BY start_line DESC", f.id)
+		if err != nil {
+			continue
+		}
+
+		var nodes []dbASTNode
+		for rowsNodes.Next() {
+			var n dbASTNode
+			if err := rowsNodes.Scan(&n.id, &n.nodeType, &n.name, &n.startLine); err == nil {
+				nodes = append(nodes, n)
+			}
+		}
+		rowsNodes.Close()
+
+		caches[f.id] = &fileCache{
+			id:    f.id,
+			lines: lines,
+			nodes: nodes,
+		}
+	}
+
+	// 5. Query all potential definition nodes (symbols) in the project
+	// Types: struct_or_interface, class, function, method
+	rowsDefs, err := s.db.QueryContext(ctx, `
+		SELECT id, file_id, node_type, name, start_line 
+		FROM ast_nodes 
+		WHERE file_id IN (SELECT id FROM source_files WHERE project_id = ?)
+		  AND node_type IN ('struct_or_interface', 'class', 'function', 'method')`, projectID)
+	if err != nil {
+		return fmt.Errorf("query definitions: %w", err)
+	}
+	defer rowsDefs.Close()
+
+	var defs []struct {
+		id        int64
+		fileID    int64
+		nodeType  string
+		name      string
+		startLine int
+	}
+	for rowsDefs.Next() {
+		var d struct {
+			id        int64
+			fileID    int64
+			nodeType  string
+			name      string
+			startLine int
+		}
+		if err := rowsDefs.Scan(&d.id, &d.fileID, &d.nodeType, &d.name, &d.startLine); err == nil {
+			// Clean name if Go/Java specific prefixes exist
+			cleanName := d.name
+			if strings.HasPrefix(cleanName, "Method:") {
+				cleanName = strings.TrimPrefix(cleanName, "Method:")
+			}
+			if strings.HasPrefix(cleanName, "Constructor:") {
+				cleanName = strings.TrimPrefix(cleanName, "Constructor:")
+			}
+			if len(cleanName) >= 3 {
+				d.name = cleanName
+				defs = append(defs, d)
+			}
+		}
+	}
+	rowsDefs.Close()
+
+	// 6. Trace occurrences of definitions in other files
+	// To avoid duplicates
+	type depKey struct {
+		src int64
+		tgt int64
+	}
+	seenDeps := make(map[depKey]bool)
+
+	// Prepare statements outside loop for performance
+	stmt, err := s.db.PrepareContext(ctx, "INSERT INTO dependencies(src_node_id, tgt_node_id, dep_type) VALUES(?, ?, ?)")
+	if err != nil {
+		return fmt.Errorf("prepare dep insert: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, def := range defs {
+		// Compile regex for word boundary
+		pattern := `\b` + regexp.QuoteMeta(def.name) + `\b`
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			continue
+		}
+
+		for otherFileID, cache := range caches {
+			// Skip references in the same file
+			if otherFileID == def.fileID {
+				continue
+			}
+
+			// Scan file lines for occurrences
+			for lineIdx, line := range cache.lines {
+				lineNum := lineIdx + 1
+
+				if re.MatchString(line) {
+					// Find enclosing node in this file
+					var enclosingID int64 = 0
+					for _, node := range cache.nodes {
+						if node.startLine <= lineNum {
+							enclosingID = node.id
+							break
+						}
+					}
+
+					// If we found an enclosing node, record the dependency
+					if enclosingID > 0 {
+						key := depKey{src: enclosingID, tgt: def.id}
+						if !seenDeps[key] {
+							seenDeps[key] = true
+							depType := "uses"
+							if def.nodeType == "function" || def.nodeType == "method" {
+								depType = "calls"
+							}
+							_, _ = stmt.ExecContext(ctx, enclosingID, def.id, depType)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return nil
 }
 
 // ---------------------------------------------------------------------------

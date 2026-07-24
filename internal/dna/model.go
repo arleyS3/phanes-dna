@@ -94,6 +94,7 @@ type SourceFile struct {
 	Language string
 	AST      []ASTNode
 	Layers   []string
+	Hash     string
 }
 
 // ASTNode is a tree-sitter derived node: class, method, field, annotation, etc.
