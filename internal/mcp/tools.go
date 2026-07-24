@@ -152,3 +152,88 @@ func (h *DNAHandlers) HandleSetupProjectRules(ctx context.Context, request mcp.C
 
 	return mcp.NewToolResultText(fmt.Sprintf("✅ PHANES_RULES.md successfully created/updated at %s and synchronized in database.", mdPath)), nil
 }
+
+func (h *DNAHandlers) HandleGetCallers(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := request.Params.Arguments
+	var symbol string
+	if args != nil {
+		symbol, _ = args["symbol"].(string)
+	}
+	if symbol == "" {
+		return mcp.NewToolResultError("missing required string parameter: symbol"), nil
+	}
+
+	callers, err := h.Store.GetCallers(ctx, symbol)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to get callers: %v", err)), nil
+	}
+
+	if len(callers) == 0 {
+		return mcp.NewToolResultText(fmt.Sprintf("No callers or usages found for symbol '%s'.", symbol)), nil
+	}
+
+	var result string
+	for _, c := range callers {
+		result += fmt.Sprintf("- %s\n", c)
+	}
+	return mcp.NewToolResultText(result), nil
+}
+
+func (h *DNAHandlers) HandleGetCallees(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := request.Params.Arguments
+	var symbol string
+	if args != nil {
+		symbol, _ = args["symbol"].(string)
+	}
+	if symbol == "" {
+		return mcp.NewToolResultError("missing required string parameter: symbol"), nil
+	}
+
+	callees, err := h.Store.GetCallees(ctx, symbol)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to get callees: %v", err)), nil
+	}
+
+	if len(callees) == 0 {
+		return mcp.NewToolResultText(fmt.Sprintf("No callees or dependencies found for symbol '%s'.", symbol)), nil
+	}
+
+	var result string
+	for _, c := range callees {
+		result += fmt.Sprintf("- %s\n", c)
+	}
+	return mcp.NewToolResultText(result), nil
+}
+
+func (h *DNAHandlers) HandleGetImpactRadius(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := request.Params.Arguments
+	var symbol string
+	var levels int
+	if args != nil {
+		symbol, _ = args["symbol"].(string)
+		if val, ok := args["levels"].(float64); ok {
+			levels = int(val)
+		}
+	}
+	if symbol == "" {
+		return mcp.NewToolResultError("missing required string parameter: symbol"), nil
+	}
+	if levels <= 0 {
+		levels = 3
+	}
+
+	impact, err := h.Store.GetImpactRadius(ctx, symbol, levels)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to get impact radius: %v", err)), nil
+	}
+
+	if len(impact) == 0 {
+		return mcp.NewToolResultText(fmt.Sprintf("No transitive callers found for symbol '%s'.", symbol)), nil
+	}
+
+	var result string
+	for _, path := range impact {
+		result += fmt.Sprintf("%s\n", path)
+	}
+	return mcp.NewToolResultText(result), nil
+}

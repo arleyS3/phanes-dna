@@ -1217,3 +1217,133 @@ func bytesToFloats(b []byte) []float32 {
 	}
 	return f
 }
+
+// GetCallers returns a list of symbols (and their file paths) that call or use the specified symbol.
+func (s *Store) GetCallers(ctx context.Context, symbol string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.name, sf.rel_path 
+		FROM dependencies d 
+		JOIN ast_nodes s ON d.src_node_id = s.id 
+		JOIN source_files sf ON s.file_id = sf.id
+		WHERE d.tgt_node_id IN (
+			SELECT id FROM ast_nodes WHERE name = ? OR name = 'Method:' || ? OR name = 'Constructor:' || ?
+		)`, symbol, symbol, symbol)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var callers []string
+	for rows.Next() {
+		var name, path string
+		if err := rows.Scan(&name, &path); err == nil {
+			callers = append(callers, fmt.Sprintf("%s (%s)", name, path))
+		}
+	}
+	return callers, rows.Err()
+}
+
+// GetCallees returns a list of symbols that are called or used by the specified symbol.
+func (s *Store) GetCallees(ctx context.Context, symbol string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT t.name, sf.rel_path 
+		FROM dependencies d 
+		JOIN ast_nodes t ON d.tgt_node_id = t.id 
+		JOIN source_files sf ON t.file_id = sf.id
+		WHERE d.src_node_id IN (
+			SELECT id FROM ast_nodes WHERE name = ? OR name = 'Method:' || ? OR name = 'Constructor:' || ?
+		)`, symbol, symbol, symbol)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var callees []string
+	for rows.Next() {
+		var name, path string
+		if err := rows.Scan(&name, &path); err == nil {
+			callees = append(callees, fmt.Sprintf("%s (%s)", name, path))
+		}
+	}
+	return callees, rows.Err()
+}
+
+// GetImpactRadius transitively traces caller dependencies up to N levels.
+func (s *Store) GetImpactRadius(ctx context.Context, symbol string, levels int) ([]string, error) {
+	if levels <= 0 {
+		levels = 3
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name FROM ast_nodes WHERE name = ? OR name = 'Method:' || ? OR name = 'Constructor:' || ?`,
+		symbol, symbol, symbol)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var queue []int64
+	visited := make(map[int64]bool)
+	nodeNames := make(map[int64]string)
+
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err == nil {
+			queue = append(queue, id)
+			visited[id] = true
+			nodeNames[id] = name
+		}
+	}
+	rows.Close()
+
+	if len(queue) == 0 {
+		return nil, nil
+	}
+
+	type levelItem struct {
+		id    int64
+		depth int
+	}
+	var bfq []levelItem
+	for _, id := range queue {
+		bfq = append(bfq, levelItem{id: id, depth: 0})
+	}
+
+	var results []string
+
+	for len(bfq) > 0 {
+		curr := bfq[0]
+		bfq = bfq[1:]
+
+		if curr.depth >= levels {
+			continue
+		}
+
+		rowsC, err := s.db.QueryContext(ctx, `
+			SELECT s.id, s.name, sf.rel_path 
+			FROM dependencies d
+			JOIN ast_nodes s ON d.src_node_id = s.id
+			JOIN source_files sf ON s.file_id = sf.id
+			WHERE d.tgt_node_id = ?`, curr.id)
+		if err != nil {
+			return nil, err
+		}
+
+		for rowsC.Next() {
+			var id int64
+			var name, path string
+			if err := rowsC.Scan(&id, &name, &path); err == nil {
+				if !visited[id] {
+					visited[id] = true
+					results = append(results, fmt.Sprintf("Level %d: %s (%s) -> calls/uses -> %s", curr.depth+1, name, path, nodeNames[curr.id]))
+					nodeNames[id] = name
+					bfq = append(bfq, levelItem{id: id, depth: curr.depth + 1})
+				}
+			}
+		}
+		rowsC.Close()
+	}
+
+	return results, nil
+}

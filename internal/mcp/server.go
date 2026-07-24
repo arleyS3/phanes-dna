@@ -40,5 +40,27 @@ func ServeStdio(st *store.Store, prov ai.Provider, projectID int64) error {
 	)
 	s.AddTool(toolSetupRules, handlers.HandleSetupProjectRules)
 
+	// Tool 5: get_callers
+	toolCallers := mcp.NewTool("get_callers",
+		mcp.WithDescription("Find what functions or methods call or use a specific symbol"),
+		mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to find callers for")),
+	)
+	s.AddTool(toolCallers, handlers.HandleGetCallers)
+
+	// Tool 6: get_callees
+	toolCallees := mcp.NewTool("get_callees",
+		mcp.WithDescription("Find what functions or structs a specific symbol calls or uses"),
+		mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to find callees for")),
+	)
+	s.AddTool(toolCallees, handlers.HandleGetCallees)
+
+	// Tool 7: get_impact_radius
+	toolImpact := mcp.NewTool("get_impact_radius",
+		mcp.WithDescription("Trace transitive caller dependencies (blast radius) for a symbol up to N levels"),
+		mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to trace")),
+		mcp.WithNumber("levels", mcp.Description("Transitive recursion levels (default 3)")),
+	)
+	s.AddTool(toolImpact, handlers.HandleGetImpactRadius)
+
 	return server.ServeStdio(s)
 }

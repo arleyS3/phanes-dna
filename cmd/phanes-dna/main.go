@@ -126,18 +126,12 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("Phanes DNA — Resident Software Architect")
+	fmt.Println("Phanes DNA — Resident Software Architect for AI Agents")
 	fmt.Println("\nUsage:")
 	fmt.Println("  phanes-dna                   Launch interactive terminal UI menu")
-	fmt.Println("  phanes-dna analyze [path]    Analyze multi-stack project (Java, Go, Python, TS/JS)")
-	fmt.Println("  phanes-dna serve             Start MCP stdio server")
-	fmt.Println("  phanes-dna review [--strict] [--ci] Run architecture compliance review")
-	fmt.Println("  phanes-dna onboard [topic]   Dev Onboarding Mentor: ask how to build features & conventions")
-	fmt.Println("  phanes-dna commit [--lang]   Generate Conventional Commit from branch & staged diff")
-	fmt.Println("  phanes-dna generate <name>   Generate feature scaffolding files according to PHANES_RULES.md")
-	fmt.Println("  phanes-dna graph             Generate visual architecture diagram (Mermaid) in PHANES_ARCHITECTURE.md")
-	fmt.Println("  phanes-dna setup [agent|rules] Install MCP config for agent, or run rules setup questionnaire")
-	fmt.Println("  phanes-dna hooks [install|uninstall] [type] Manage Git pre-commit & pre-push hooks")
+	fmt.Println("  phanes-dna serve             Start MCP stdio server (for OpenCode, Codex, Antigravity, Kiro)")
+	fmt.Println("  phanes-dna analyze [path]    Analyze project and build the call graph")
+	fmt.Println("  phanes-dna setup [agent]     Install MCP server configuration in AI Agent editors")
 	fmt.Println("  phanes-dna doctor            Execute environment health & ecosystem diagnostics")
 	fmt.Println("  phanes-dna version           Show binary version")
 }
