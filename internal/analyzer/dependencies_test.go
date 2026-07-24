@@ -14,7 +14,6 @@ func TestValidateImports_JavaSpring3(t *testing.T) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	// Create pom.xml with Spring Boot 3
 	pomContent := `
 <project>
     <parent>
@@ -25,7 +24,6 @@ func TestValidateImports_JavaSpring3(t *testing.T) {
 </project>`
 	_ = os.WriteFile(filepath.Join(tmpDir, "pom.xml"), []byte(pomContent), 0644)
 
-	// Code content importing javax
 	code := `
 package com.example.service;
 import javax.persistence.Entity;
@@ -60,7 +58,6 @@ require (
 )`
 	_ = os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod), 0644)
 
-	// Code importing allowed and ghost packages
 	code := `
 package main
 
@@ -110,5 +107,68 @@ import fs from 'fs';
 	}
 	if !strings.Contains(violations[0], "lodash") {
 		t.Errorf("expected violation for lodash, got: %s", violations[0])
+	}
+}
+
+func TestValidateImports_CustomRules(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "phanes-custom-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// Write custom rules in PHANES_RULES.md
+	rulesContent := `
+# Architectural Rules
+## Import Rules
+- Do not import 'moment', use 'date-fns'
+- Do not import 'axios', use 'fetch'
+- Do not import 'legacy-lib'
+`
+	_ = os.WriteFile(filepath.Join(tmpDir, "PHANES_RULES.md"), []byte(rulesContent), 0644)
+
+	// Code importing forbidden packages
+	code := `
+import moment from 'moment';
+import axios from 'axios';
+import { Something } from 'legacy-lib';
+import express from 'express';
+`
+
+	// Write dummy package.json so JS validation doesn't flag everything else
+	packageJson := `
+{
+  "dependencies": {
+    "moment": "^2.29.4",
+    "axios": "^1.4.0",
+    "legacy-lib": "^1.0.0",
+    "express": "^4.18.2"
+  }
+}`
+	_ = os.WriteFile(filepath.Join(tmpDir, "package.json"), []byte(packageJson), 0644)
+
+	violations := ValidateImports(tmpDir, "index.ts", code)
+	if len(violations) != 3 {
+		t.Errorf("expected 3 custom rule violations, got %d: %v", len(violations), violations)
+	}
+
+	foundMoment := false
+	foundAxios := false
+	foundLegacy := false
+
+	for _, v := range violations {
+		if strings.Contains(v, "moment") && strings.Contains(v, "date-fns") {
+			foundMoment = true
+		}
+		if strings.Contains(v, "axios") && strings.Contains(v, "fetch") {
+			foundAxios = true
+		}
+		if strings.Contains(v, "legacy-lib") {
+			foundLegacy = true
+		}
+	}
+
+	if !foundMoment || !foundAxios || !foundLegacy {
+		t.Errorf("missing expected violations in results: %v", violations)
 	}
 }
