@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -232,6 +233,147 @@ func TestHandleGetProjectDNA_KeywordSearch(t *testing.T) {
 	}
 }
 
+func TestHandleGetProjectDNA_RespectsTokenBudget(t *testing.T) {
+	t.Setenv("PHANES_CONTEXT_BUDGET", "60")
+
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: "."})
+	fileID, _ := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: "app/Order.java"})
+
+	// Insert enough cards to blow past a 60-token budget.
+	for i := 0; i < 20; i++ {
+		card := dna.SymbolCard{
+			File: "app/order/OrderService.java", Layer: "service",
+			Kind: "class", Name: fmt.Sprintf("OrderService%d", i), Line: i * 10,
+			Annotations: []string{"Service"},
+			Members: []dna.Member{
+				{Kind: "field", Name: "repo", Type: "OrderRepository", Annotations: []string{"Autowired"}, Line: 1},
+				{Kind: "method", Name: "saveOrder", Params: "Order", Returns: "Order", Line: 2},
+			},
+		}
+		_, _ = st.InsertChunk(ctx, fileID, &dna.Chunk{
+			StartLine: i,
+			Content:   dna.PackCards([]dna.SymbolCard{card}),
+		})
+	}
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_project_dna"
+	req.Params.Arguments = map[string]any{"query": "OrderService"}
+
+	res, err := handlers.HandleGetProjectDNA(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	if got := dna.EstimateTokens(text); got > 60 {
+		t.Fatalf("response exceeded configured budget: %d tokens\n---\n%s", got, text)
+	}
+	if !strings.Contains(text, "budget=60") {
+		t.Fatalf("response must disclose the budget applied, got: %s", text)
+	}
+}
+
+func TestHandleGetProjectDNA_InvalidBudgetFallsBackToDefault(t *testing.T) {
+	t.Setenv("PHANES_CONTEXT_BUDGET", "abc")
+
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: "."})
+	fileID, _ := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: "app/Order.java"})
+	_, _ = st.InsertChunk(ctx, fileID, &dna.Chunk{StartLine: 0, Content: "C:OrderService"})
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_project_dna"
+	req.Params.Arguments = map[string]any{"query": "OrderService"}
+
+	res, err := handlers.HandleGetProjectDNA(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	if !strings.Contains(text, fmt.Sprintf("budget=%d", dna.DefaultContextBudget)) {
+		t.Fatalf("invalid budget must fall back to the %d default, got: %s", dna.DefaultContextBudget, text)
+	}
+	if !strings.Contains(text, "C:OrderService") {
+		t.Fatalf("expected card content in response, got: %s", text)
+	}
+}
+
+func TestHandleGetProjectDNA_DedupesFileHeadersAndKeepsWholeCards(t *testing.T) {
+	t.Setenv("PHANES_CONTEXT_BUDGET", "300")
+
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: "."})
+	fileID, _ := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: "app/order/OrderService.java"})
+
+	// 12 cards from the SAME file: each chunk carries its own F: header.
+	for i := 0; i < 12; i++ {
+		card := dna.SymbolCard{
+			File: "app/order/OrderService.java", Layer: "service",
+			Kind: "class", Name: fmt.Sprintf("OrderService%d", i), Line: i * 10,
+			Members: []dna.Member{
+				{Kind: "method", Name: "saveOrder", Params: "Order", Returns: "Order", Line: 1},
+			},
+		}
+		_, _ = st.InsertChunk(ctx, fileID, &dna.Chunk{
+			StartLine: i,
+			Content:   dna.PackCards([]dna.SymbolCard{card}),
+		})
+	}
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_project_dna"
+	req.Params.Arguments = map[string]any{"query": "OrderService"}
+
+	res, err := handlers.HandleGetProjectDNA(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := getResultText(res)
+
+	if n := strings.Count(text, "F:app/order/OrderService.java|service"); n != 1 {
+		t.Errorf("file header must appear once, got %d\n---\n%s", n, text)
+	}
+	if !strings.Contains(text, " m:saveOrder(Order):Order") {
+		t.Errorf("expected whole cards with signatures, got:\n%s", text)
+	}
+	if strings.Contains(text, "detail=names-only") {
+		t.Errorf("must not degrade to names-only when whole cards fit:\n%s", text)
+	}
+	if got := dna.EstimateTokens(text); got > 300 {
+		t.Errorf("response exceeded budget: %d tokens", got)
+	}
+}
+
 func TestHandleValidateCode(t *testing.T) {
 	st, err := store.NewStore(":memory:")
 	if err != nil {
@@ -276,5 +418,191 @@ func TestHandleValidateCode(t *testing.T) {
 	text := getResultText(res)
 	if !strings.Contains(text, "jakarta.persistence") {
 		t.Errorf("expected validation failure recommending jakarta, got: %s", text)
+	}
+}
+
+// TestHandleReviewArchitecture_CombinedCodeHealthAndArchitectureViolations
+// covers the code-health-audit spec's "Combined violation output" scenario:
+// a project with both a layer-rule violation and a God Object file must
+// surface both violation types through a single review_architecture call,
+// with no separate tool call required.
+func TestHandleReviewArchitecture_CombinedCodeHealthAndArchitectureViolations(t *testing.T) {
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create memory store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	tmpDir, err := os.MkdirTemp("", "phanes-mcp-health-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	projID, err := st.InsertProject(ctx, &dna.Project{Name: "combined-test", RootPath: tmpDir})
+	if err != nil {
+		t.Fatalf("InsertProject: %v", err)
+	}
+
+	// A real, forbidden layer dependency: GetViolations wipes the
+	// violations table on every call and regenerates it from AuditArchitecture,
+	// AuditNamingConventions, AuditNoEmojisInComments, and AuditCodeHealth —
+	// so the architecture violation must come from actual layer_rules +
+	// mismatched imports, not a direct manual INSERT (which would be wiped).
+	if _, err := st.RawDB().ExecContext(ctx,
+		"INSERT INTO layer_rules(src_layer, tgt_layer, allowed, severity) VALUES(?, ?, ?, ?)",
+		"controller", "domain", 0, "error"); err != nil {
+		t.Fatalf("insert layer_rule: %v", err)
+	}
+
+	controllerFile := "pkg/controller/handler.go"
+	fullControllerFile := filepath.Join(tmpDir, controllerFile)
+	if err := os.MkdirAll(filepath.Dir(fullControllerFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullControllerFile, []byte("package controller\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	controllerFileID, err := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: controllerFile, Layers: []string{"controller"}})
+	if err != nil {
+		t.Fatalf("InsertSourceFile(controller): %v", err)
+	}
+	if _, err := st.InsertASTNode(ctx, controllerFileID, nil, &dna.ASTNode{Type: "import", Name: "pkg/domain", Line: 3}); err != nil {
+		t.Fatalf("InsertASTNode(import): %v", err)
+	}
+
+	domainFile := "pkg/domain/service.go"
+	fullDomainFile := filepath.Join(tmpDir, domainFile)
+	if err := os.MkdirAll(filepath.Dir(fullDomainFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullDomainFile, []byte("package domain\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: domainFile, Layers: []string{"domain"}}); err != nil {
+		t.Fatalf("InsertSourceFile(domain): %v", err)
+	}
+
+	// A God Object file: 25 indexed methods > default max_functions_per_file (20).
+	godFile := "pkg/god.go"
+	fullGodFile := filepath.Join(tmpDir, godFile)
+	if err := os.MkdirAll(filepath.Dir(fullGodFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullGodFile, []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileID, err := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: godFile, Layers: []string{"domain"}})
+	if err != nil {
+		t.Fatalf("InsertSourceFile: %v", err)
+	}
+	for i := 0; i < 25; i++ {
+		if _, err := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "method", Name: "M" + string(rune('A'+i)), Line: 1 + i}); err != nil {
+			t.Fatalf("InsertASTNode: %v", err)
+		}
+	}
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "review_architecture"
+
+	res, err := handlers.HandleReviewArchitecture(ctx, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected non-error result, got error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	if !strings.Contains(text, "controller-imports-domain") {
+		t.Errorf("expected real architecture violation (controller-imports-domain) in combined output, got: %s", text)
+	}
+	if !strings.Contains(text, "code-health-god-object") {
+		t.Errorf("expected code-health-god-object violation in combined output, got: %s", text)
+	}
+}
+
+func TestHandleGetContextTelepathy(t *testing.T) {
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create memory store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test-proj", RootPath: "/tmp/test"})
+
+	handlers := NewDNAHandlers(st, projID)
+
+	// Set up a mock predicted bundle in database
+	err = st.SavePredictedBundle(ctx, projID, "src/UserController.java", "F:src/UserController.java\nC:UserController")
+	if err != nil {
+		t.Fatalf("SavePredictedBundle failed: %v", err)
+	}
+
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_context_telepathy"
+	req.Params.Arguments = map[string]any{"active_file": "src/UserController.java"}
+
+	res, err := handlers.HandleGetContextTelepathy(ctx, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected success, got error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	if !strings.Contains(text, "UserController") {
+		t.Errorf("expected UserController in bundle, got: %s", text)
+	}
+}
+
+func TestHandleReadTelepathyContext(t *testing.T) {
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create memory store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test-proj", RootPath: "/tmp/test"})
+
+	handlers := NewDNAHandlers(st, projID)
+
+	// Verify initial empty read state
+	req := mcp.ReadResourceRequest{}
+	req.Params.URI = "telepathy://context"
+
+	res, err := handlers.HandleReadTelepathyContext(ctx, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res) == 0 {
+		t.Fatalf("expected resource content response")
+	}
+	tc, ok := res[0].(mcp.TextResourceContents)
+	if !ok {
+		t.Fatalf("expected TextResourceContents, got %T", res[0])
+	}
+	if !strings.Contains(tc.Text, "No telepathy context") {
+		t.Errorf("expected placeholder text, got: %s", tc.Text)
+	}
+
+	// Set up a predicted bundle
+	err = st.SavePredictedBundle(ctx, projID, "src/OrderController.java", "F:src/OrderController.java\nC:OrderController")
+	if err != nil {
+		t.Fatalf("SavePredictedBundle failed: %v", err)
+	}
+
+	res, err = handlers.HandleReadTelepathyContext(ctx, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc = res[0].(mcp.TextResourceContents)
+	if !strings.Contains(tc.Text, "OrderController") {
+		t.Errorf("expected OrderController in bundle, got: %s", tc.Text)
 	}
 }

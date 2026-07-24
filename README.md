@@ -21,7 +21,9 @@
 
 **The Problem**: AI coding agents lose architectural context across sessions, violating layer boundaries (e.g., calling raw DB queries inside a UI controller or bypassing domain services).
 
-**The Solution**: Phanes DNA acts as an in-process architect. It parses multi-stack codebases, enforces layer rules via SQLite vector storage, compresses context with **Caveman Filtering** (saving ~40–65% of tokens), and gates code via Git Hooks and GitHub Actions.
+**The Solution**: Phanes DNA acts as an in-process architect. It parses multi-stack codebases, enforces layer rules via SQLite storage, ships context as **symbol cards under a hard token budget** (91.6% smaller payloads than whole-file context, measured on this repo), applies **Caveman Filtering** to architectural prose, and gates code via Git Hooks and GitHub Actions.
+
+**No LLM required**: Phanes DNA does not call, configure, or depend on any AI provider (Ollama, Gemini, Anthropic, etc.) of its own. It is a pure MCP tool server — the AI coding agent connecting to it (Claude, Cursor, OpenCode, Kiro, Codex, ...) is the only LLM involved.
 
 ---
 
@@ -42,8 +44,11 @@
 
 1. **MCP Stdio Server (`phanes-dna serve`)**:
    - Exposes `get_project_dna` and `review_architecture` tools natively to Claude Code, Cursor, Antigravity, OpenCode, Amazon Q Developer, Kiro, and Codex.
-2. **Caveman Token Compression Engine**:
-   - Strips courtesies, hedging, connectors, and unneeded articles from architectural context before sending to LLMs, reducing prompt token costs by up to 65%.
+2. **Symbol Card Packing + Deterministic Token Budget**:
+   - Source code is never shipped verbatim. Each top-level type or function is indexed as a **symbol card** (location, layer, annotations, member signatures — no bodies), measured at **91.6% fewer payload bytes** than whole-file context on this repository.
+   - Every `get_project_dna` response is capped by a hard token ceiling (`PHANES_CONTEXT_BUDGET`, default 800). When the payload does not fit, a fixed prune ladder runs — fields → member annotations → type annotations → methods → file names — and the response discloses which rung was applied.
+3. **Caveman Prose Filter**:
+   - Strips courtesies, hedging, connectors, and unneeded articles from architectural *prose* (rules, violation messages), reducing those strings by up to 65%. It targets natural language, not code — code reduction comes from card packing above.
 3. **Local Cache & Sync Engine (`.dna` bundles)**:
    - Export project rules and architecture state into an ultralight, gzip-compressed `.dna` bundle (~150 bytes) to check into Git so the entire team shares identical architectural boundaries.
 4. **Git Hooks Integration**:
@@ -106,7 +111,7 @@ phanes-dna
 | `phanes-dna setup [agent]` | Auto-configure MCP stdio entry for AI assistants (`claude`, `cursor`, `antigravity`, `opencode`, `amazonq`, `kiro`, `all`) |
 | `phanes-dna hooks install` | Install Git pre-commit & pre-push hooks |
 | `phanes-dna doctor` | Execute environment health & ecosystem diagnostics |
-| `phanes-dna version` | Display binary version and active AI provider |
+| `phanes-dna version` | Display binary version |
 
 ---
 

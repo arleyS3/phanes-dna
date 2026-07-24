@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/arleyS3/phanes-dna/internal/setup"
 	"github.com/arleyS3/phanes-dna/internal/store"
 	"github.com/arleyS3/phanes-dna/internal/tui"
+	"github.com/arleyS3/phanes-dna/internal/watcher"
 	"github.com/charmbracelet/huh"
 )
 
@@ -49,6 +51,8 @@ func main() {
 	switch command {
 	case "analyze":
 		runAnalyze(st)
+	case "watch":
+		runWatch(st)
 	case "serve":
 		runServe(st)
 	case "review":
@@ -68,7 +72,8 @@ func main() {
 			os.Exit(1)
 		}
 		rulesPath := filepath.Join(".", "PHANES_RULES.md")
-		if err := githooks.ValidateCommitMessageFromFile(os.Args[2], rulesPath); err != nil {
+		layerCtx := buildScopeLayerContext(st)
+		if err := githooks.ValidateCommitMessageFromFile(os.Args[2], rulesPath, layerCtx); err != nil {
 			fmt.Fprintf(os.Stderr, "❌ Phanes DNA: Commit validation error: %v\n", err)
 			os.Exit(1)
 		}
@@ -102,12 +107,68 @@ func main() {
 	}
 }
 
+// buildScopeLayerContext resolves the current commit's staged/changed files
+// via `git diff` and their architectural layers via the store's
+// GetFileLayers, to power the optional, non-blocking scope-vs-layer
+// cross-check in ValidateCommitMessageFromFile. It returns nil (skipping the
+// cross-check silently) whenever git context or layer resolution is
+// unavailable — this keeps the check strictly best-effort and never
+// blocking on its own.
+func buildScopeLayerContext(st *store.Store) *githooks.ScopeLayerContext {
+	changedFiles := gitDiffCachedFiles()
+	if len(changedFiles) == 0 {
+		return nil
+	}
+
+	ctx := context.Background()
+	absPath, err := filepath.Abs(".")
+	if err != nil {
+		return nil
+	}
+
+	proj, err := st.GetProjectByPath(ctx, absPath)
+	if err != nil || proj == nil {
+		return nil
+	}
+
+	fileLayers, err := st.GetFileLayers(ctx, proj.ID, changedFiles)
+	if err != nil {
+		return nil
+	}
+
+	return &githooks.ScopeLayerContext{
+		ChangedFiles: changedFiles,
+		FileLayers:   fileLayers,
+	}
+}
+
+// gitDiffCachedFiles returns the list of staged file paths for the current
+// commit (`git diff --cached --name-only`), or an empty slice if git is
+// unavailable or the command fails.
+func gitDiffCachedFiles() []string {
+	cmd := exec.Command("git", "diff", "--cached", "--name-only")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+
+	var files []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			files = append(files, line)
+		}
+	}
+	return files
+}
+
 func printUsage() {
 	fmt.Println("Phanes DNA — Resident Software Architect for AI Agents")
 	fmt.Println("\nUsage:")
 	fmt.Println("  phanes-dna                   Launch interactive terminal UI menu")
 	fmt.Println("  phanes-dna serve             Start MCP stdio server (for OpenCode, Codex, Antigravity, Kiro)")
 	fmt.Println("  phanes-dna analyze [path]    Analyze project and build the call graph")
+	fmt.Println("  phanes-dna watch [path]      Start recursive file watcher & predictive pre-warmer")
 	fmt.Println("  phanes-dna setup [agent]     Install MCP server configuration in AI Agent editors")
 	fmt.Println("  phanes-dna doctor            Execute environment health & ecosystem diagnostics")
 	fmt.Println("  phanes-dna version           Show binary version")
@@ -206,16 +267,18 @@ func runAnalyze(st *store.Store) {
 			_, _ = st.InsertASTNode(ctx, fileID, nil, &node)
 		}
 
-		// Store chunk content
-		content, _ := os.ReadFile(path)
-		chunk := &dna.Chunk{
-			FilePath:  rel,
-			StartLine: 1,
-			EndLine:   len(sf.AST),
-			Content:   string(content),
+		// Store one symbol-level context card per top-level symbol instead of the
+		// whole file: this is what caps get_project_dna payloads (see
+		// openspec/changes/context-telepathy-foundation).
+		for idx, card := range dna.CardsFromFile(sf) {
+			_, _ = st.InsertChunk(ctx, fileID, &dna.Chunk{
+				FilePath:  rel,
+				StartLine: idx,
+				EndLine:   card.Line,
+				Content:   dna.PackCards([]dna.SymbolCard{card}),
+			})
 		}
 
-		_, _ = st.InsertChunk(ctx, fileID, chunk)
 		filesCount++
 		return nil
 	})
@@ -233,10 +296,10 @@ func runAnalyze(st *store.Store) {
 		}
 	}
 
-	// Resolve the real AST symbol call-graph dependency edges
-	fmt.Println("🔗 Building architectural dependency call-graph...")
-	if err := st.ResolveDependencies(ctx, projID); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: Failed to resolve symbol dependencies: %v\n", err)
+	// Rebuild the semantic dependency graph from indexed AST data.
+	fmt.Println("🔗 Building semantic dependency graph (import-scoped, annotation-aware)...")
+	if err := st.BuildSemanticGraph(ctx, projID); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: Failed to build semantic graph: %v\n", err)
 	}
 
 	fmt.Printf("✅ Analysis complete. Indexed %d multi-stack source files into project ID %d.\n", filesCount, projID)
@@ -246,8 +309,25 @@ func runServe(st *store.Store) {
 	ctx := context.Background()
 	projects, err := st.ListProjects(ctx)
 	var projID int64 = 1
+	var projectPath string
 	if err == nil && len(projects) > 0 {
 		projID = projects[0].ID
+		projectPath = projects[0].RootPath
+	} else {
+		if absPath, errAbs := filepath.Abs("."); errAbs == nil {
+			projectPath = absPath
+		}
+	}
+
+	if projectPath != "" {
+		go func() {
+			w, err := watcher.NewWatcher(projectPath, func(path string) {
+				_ = watcher.IncrementalIndex(ctx, st, projID, path)
+			})
+			if err == nil {
+				_ = w.Start(ctx)
+			}
+		}()
 	}
 
 	if err := mcp.ServeStdio(st, projID); err != nil {
@@ -296,10 +376,6 @@ func runReview(st *store.Store) {
 		os.Exit(1)
 	}
 }
-
-
-
-
 
 func runSetup() {
 	var target string
@@ -406,8 +482,6 @@ func runHooks() {
 	}
 }
 
-
-
 // runGraph genera y guarda el diagrama de arquitectura interactivo (Mermaid) de las dependencias.
 func runGraph(st *store.Store) {
 	ctx := context.Background()
@@ -454,4 +528,53 @@ func calculateFileHash(path string) (string, error) {
 	h := fnv.New64a()
 	_, _ = h.Write(content)
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func runWatch(st *store.Store) {
+	targetDir := "."
+	if len(os.Args) > 2 {
+		targetDir = os.Args[2]
+	}
+
+	absPath, err := filepath.Abs(targetDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid path: %v\n", err)
+		os.Exit(1)
+	}
+
+	ctx := context.Background()
+	proj, err := st.GetProjectByPath(ctx, absPath)
+	if err != nil || proj == nil {
+		projName := filepath.Base(absPath)
+		projID, err := st.InsertProject(ctx, &dna.Project{
+			Name:       projName,
+			RootPath:   absPath,
+			DetectedAt: time.Now(),
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to register project for watching: %v\n", err)
+			os.Exit(1)
+		}
+		proj = &dna.Project{ID: projID, RootPath: absPath, Name: projName}
+	}
+
+	fmt.Printf("🔮 Starting Phanes Context Telepathy Watcher on %s...\n", absPath)
+
+	w, err := watcher.NewWatcher(absPath, func(path string) {
+		fmt.Printf("📝 Detected change: %s. Re-indexing & pre-warming bundle...\n", filepath.Base(path))
+		if err := watcher.IncrementalIndex(ctx, st, proj.ID, path); err != nil {
+			fmt.Fprintf(os.Stderr, "  ⚠️ Incremental index failed: %v\n", err)
+		} else {
+			fmt.Printf("  ✅ Done!\n")
+		}
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to initialize watcher: %v\n", err)
+		os.Exit(1)
+	}
+
+	if err := w.Start(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "Watcher stopped with error: %v\n", err)
+		os.Exit(1)
+	}
 }

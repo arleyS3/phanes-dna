@@ -129,7 +129,7 @@ func walkPython(node *sitter.Node, source []byte, sf *dna.SourceFile) {
 	case "class_definition":
 		name := extractIdentifier(node, source)
 		doc := extractPythonDocstring(node, source)
-		
+
 		classNode := dna.ASTNode{
 			Type: "class",
 			Name: name,

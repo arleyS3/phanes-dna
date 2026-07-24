@@ -21,7 +21,9 @@
 
 **El Problema**: Los agentes de código pierden el contexto arquitectónico entre sesiones, violando los límites de capa (por ejemplo, llamando a consultas SQL directas en un controlador de UI o salteándose la capa de servicios).
 
-**La Solución**: Phanes DNA analiza el repositorio, aplica reglas de gobernanza mediante almacenamiento vectorial en SQLite, comprime el contexto con el motor **Caveman Filtering** (ahorrando entre un 40% y 65% de tokens) y protege el código mediante Git Hooks y GitHub Actions.
+**La Solución**: Phanes DNA analiza el repositorio, aplica reglas de gobernanza mediante almacenamiento en SQLite, entrega el contexto como **fichas de símbolo bajo un techo duro de tokens** (payloads 91,6% más chicos que el contexto de archivo completo, medido sobre este repo), aplica **Caveman Filtering** a la prosa arquitectónica y protege el código mediante Git Hooks y GitHub Actions.
+
+**No requiere LLM propio**: Phanes DNA no llama, configura ni depende de ningún proveedor de IA propio (Ollama, Gemini, Anthropic, etc.). Es un servidor de herramientas MCP puro — el agente de codificación que se conecta a él (Claude, Cursor, OpenCode, Kiro, Codex, ...) es el único LLM involucrado.
 
 ---
 
@@ -42,8 +44,11 @@
 
 1. **Servidor MCP Stdio (`phanes-dna serve`)**:
    - Expone de forma nativa las herramientas `get_project_dna` y `review_architecture` a Claude Code, Cursor, Antigravity, OpenCode, Amazon Q Developer, Kiro y Codex.
-2. **Motor de Compresión Caveman**:
-   - Elimina cortesías, conectores y artículos innecesarios del contexto arquitectónico antes de enviarlo a los LLMs, reduciendo el costo de tokens en los prompts hasta en un 65%.
+2. **Empaquetado en Fichas de Símbolo + Presupuesto Determinista de Tokens**:
+   - El código fuente nunca se envía literal. Cada tipo o función de primer nivel se indexa como una **ficha de símbolo** (ubicación, capa, anotaciones, firmas de miembros — sin cuerpos), con **91,6% menos bytes de payload** que el contexto de archivo completo medido sobre este repositorio.
+   - Toda respuesta de `get_project_dna` está limitada por un techo duro de tokens (`PHANES_CONTEXT_BUDGET`, 800 por defecto). Si no entra, se aplica una escalera de podado fija — campos → anotaciones de miembros → anotaciones de tipo → métodos → nombres de archivo — y la respuesta declara qué escalón se usó.
+3. **Filtro Caveman de Prosa**:
+   - Elimina cortesías, hedging, conectores y artículos innecesarios de la *prosa* arquitectónica (reglas, mensajes de violación), reduciendo esas cadenas hasta un 65%. Apunta a lenguaje natural, no a código: la reducción de código viene del empaquetado en fichas.
 3. **Local Cache & Sync Engine (bundles `.dna`)**:
    - Exporta las reglas del proyecto a un archivo comprimido ultraliviano `.dna` (~150 bytes) para sincronizar en Git y compartir límites arquitectónicos entre todos los desarrolladores del equipo.
 4. **Integración con Git Hooks**:
@@ -106,7 +111,7 @@ phanes-dna
 | `phanes-dna setup [agente]` | Autoconfigura MCP para asistentes de IA (`claude`, `cursor`, `antigravity`, `opencode`, `amazonq`, `kiro`, `all`) |
 | `phanes-dna hooks install` | Instala hooks de Git pre-commit y pre-push |
 | `phanes-dna doctor` | Ejecuta diagnósticos de salud del entorno y ecosistema |
-| `phanes-dna version` | Muestra la versión del binario y el proveedor de IA activo |
+| `phanes-dna version` | Muestra la versión del binario |
 
 ---
 

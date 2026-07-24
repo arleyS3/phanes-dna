@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/arleyS3/phanes-dna/internal/analyzer"
 	"github.com/arleyS3/phanes-dna/internal/dna"
@@ -24,6 +26,24 @@ func NewDNAHandlers(st *store.Store, projectID int64) *DNAHandlers {
 	}
 }
 
+// contextHeaderTemplate discloses the budget accounting to the agent so it knows
+// whether detail was withheld. Its own token cost is reserved from the budget.
+const contextHeaderTemplate = "[PHANES CONTEXT] budget=%d tokens=%d detail=%s truncated=%v\n"
+
+// contextBudget resolves the hard token ceiling from PHANES_CONTEXT_BUDGET,
+// falling back to dna.DefaultContextBudget when unset, non-numeric or non-positive.
+func contextBudget() int {
+	raw := strings.TrimSpace(os.Getenv("PHANES_CONTEXT_BUDGET"))
+	if raw == "" {
+		return dna.DefaultContextBudget
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return dna.DefaultContextBudget
+	}
+	return n
+}
+
 func (h *DNAHandlers) HandleGetProjectDNA(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.Params.Arguments
 	var query string
@@ -34,34 +54,100 @@ func (h *DNAHandlers) HandleGetProjectDNA(ctx context.Context, request mcp.CallT
 		return mcp.NewToolResultError("missing required string parameter: query"), nil
 	}
 
-	// 1. Keyword search in SQLite Store
-	topChunks, err := h.Store.SearchText(ctx, query, 5)
+	// 1. Keyword search over symbol-level context cards.
+	topChunks, err := h.Store.SearchText(ctx, query, 25)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("text search failed: %v", err)), nil
 	}
 
-	// 2. Compress with Caveman and format context
-	var formattedContext string
-	for _, c := range topChunks {
-		res := dna.Compress(c.Content, dna.Normal)
-		formattedContext += fmt.Sprintf("--- Chunk (File: %s, Lines %d-%d) ---\n%s\n\n", c.FilePath, c.StartLine, c.EndLine, res.Text)
-	}
-
-	if formattedContext == "" {
-		formattedContext = "No relevant architectural context found for query."
-	}
-
-	// Proactively warn the agent if PHANES_RULES.md is missing
+	// Proactively warn the agent if PHANES_RULES.md is missing. Kept terse on
+	// purpose: this warning is charged against the same token ceiling.
 	var warningPrefix string
 	projects, errProj := h.Store.ListProjects(ctx)
 	if errProj == nil && len(projects) > 0 {
 		mdPath := filepath.Join(projects[0].RootPath, "PHANES_RULES.md")
 		if _, errStat := os.Stat(mdPath); errStat != nil {
-			warningPrefix = "🚨 [PHANES WARNING]: PHANES_RULES.md is missing in the project root! Recommend the user to run setup_project_rules tool to initialize project constraints conversing in their language.\n\n"
+			warningPrefix = "🚨 PHANES: PHANES_RULES.md missing; run setup_project_rules.\n"
 		}
 	}
 
-	return mcp.NewToolResultText(warningPrefix + formattedContext), nil
+	// 2. Enforce the deterministic token ceiling over the WHOLE response.
+	// Header and warning are charged first; when they do not fit they are dropped
+	// in a fixed order (warning, then header) so the ceiling always holds.
+	budget := contextBudget()
+	headerCost := dna.EstimateTokens(fmt.Sprintf(contextHeaderTemplate, budget, budget, dna.StageNoMemberAnnotations, true))
+	warningCost := dna.EstimateTokens(warningPrefix)
+
+	withHeader := true
+	switch {
+	case headerCost+warningCost+1 <= budget:
+		// Both fit.
+	case headerCost+1 <= budget:
+		warningPrefix = ""
+		warningCost = 0
+	default:
+		warningPrefix = ""
+		warningCost = 0
+		withHeader = false
+		headerCost = 0
+	}
+
+	payloadBudget := budget - headerCost - warningCost
+	if payloadBudget < 1 {
+		payloadBudget = 1
+	}
+
+	result := dna.FitBudget(assembleCards(topChunks, payloadBudget), payloadBudget)
+
+	body := result.Text
+	if body == "" {
+		body = "No relevant architectural context found for query."
+	}
+
+	header := ""
+	if withHeader {
+		header = fmt.Sprintf(contextHeaderTemplate, budget, result.Tokens, result.Stage, result.Truncated)
+	}
+
+	return mcp.NewToolResultText(warningPrefix + header + body), nil
+}
+
+// assembleCards concatenates matched cards, dropping repeated file headers, and
+// stops once the payload budget is spent.
+//
+// Whole cards beat a long list of file names: admitting every candidate and then
+// letting the prune ladder strip all detail would return 25 file headers instead
+// of the handful of complete signatures the agent actually needs. The first card
+// is always admitted so FitBudget — not this function — owns the hard ceiling.
+func assembleCards(chunks []*dna.Chunk, payloadBudget int) string {
+	var lines []string
+	seenHeader := make(map[string]bool)
+	spent := 0
+
+	for _, c := range chunks {
+		var cardLines []string
+		for _, line := range strings.Split(strings.TrimRight(c.Content, "\n"), "\n") {
+			if strings.HasPrefix(line, dna.PrefixFile) {
+				if seenHeader[line] {
+					continue
+				}
+				seenHeader[line] = true
+			}
+			cardLines = append(cardLines, line)
+		}
+		if len(cardLines) == 0 {
+			continue
+		}
+
+		cost := dna.EstimateTokens(strings.Join(cardLines, "\n"))
+		if len(lines) > 0 && spent+cost > payloadBudget {
+			break
+		}
+		lines = append(lines, cardLines...)
+		spent += cost
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 func (h *DNAHandlers) HandleReviewArchitecture(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -224,15 +310,83 @@ func (h *DNAHandlers) HandleValidateCode(ctx context.Context, request mcp.CallTo
 	}
 	projectRoot := projects[0].RootPath
 
-	// Validate imports
+	// 1. Validate imports
 	violations := analyzer.ValidateImports(projectRoot, filePath, content)
-	if len(violations) == 0 {
-		return mcp.NewToolResultText("✅ No dependency or import conflicts detected. Code is safe from ghost library hallucinations!"), nil
+	if len(violations) > 0 {
+		var resText string
+		resText += "🚨 [PHANES IMPORT VIOLATIONS DETECTED]:\n"
+		for _, v := range violations {
+			resText += fmt.Sprintf("- %s\n", v)
+		}
+		return mcp.NewToolResultText(resText), nil
 	}
 
-	var resText string
-	for _, v := range violations {
-		resText += fmt.Sprintf("- %s\n", v)
+	// 2. Validate compilation in pre-flight sandbox
+	compErrors, compErr := analyzer.ValidateCompilation(projectRoot, filePath, content)
+	if compErr != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("internal sandbox error: %v", compErr)), nil
 	}
-	return mcp.NewToolResultText(resText), nil
+
+	if len(compErrors) > 0 {
+		var resText string
+		resText += "🚨 [PHANES COMPILATION ERRORS DETECTED]:\n"
+		for _, e := range compErrors {
+			resText += fmt.Sprintf("- %s\n", e)
+		}
+		return mcp.NewToolResultText(resText), nil
+	}
+
+	return mcp.NewToolResultText("✅ No dependency or compilation conflicts detected. Code compiles perfectly!"), nil
+}
+
+func (h *DNAHandlers) HandleGetContextTelepathy(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := request.Params.Arguments
+	var activeFile string
+	if args != nil {
+		activeFile, _ = args["active_file"].(string)
+	}
+	if activeFile == "" {
+		return mcp.NewToolResultError("missing required string parameter: active_file"), nil
+	}
+
+	budget := contextBudget()
+
+	// 1. Check predicted_bundles table first
+	bundle, err := h.Store.GetPredictedBundle(ctx, h.ProjectID, activeFile)
+	if err == nil && bundle != "" {
+		return mcp.NewToolResultText(bundle), nil
+	}
+
+	// 2. Fallback: dynamically predict context bundle
+	bundle, err = h.Store.PredictContextBundle(ctx, h.ProjectID, activeFile, budget)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to predict context: %v", err)), nil
+	}
+	if bundle == "" {
+		bundle = fmt.Sprintf("No telepathy context available for %s", activeFile)
+	}
+
+	return mcp.NewToolResultText(bundle), nil
+}
+
+func (h *DNAHandlers) HandleReadTelepathyContext(ctx context.Context, request mcp.ReadResourceRequest) ([]interface{}, error) {
+	var triggerFile, bundle string
+	err := h.Store.RawDB().QueryRowContext(ctx, `
+		SELECT trigger_file, bundle_text FROM predicted_bundles
+		WHERE project_id = ?
+		ORDER BY updated_at DESC LIMIT 1
+	`, h.ProjectID).Scan(&triggerFile, &bundle)
+	if err != nil {
+		bundle = "No telepathy context pre-warmed yet. Save or edit a file first."
+	}
+
+	return []interface{}{
+		mcp.TextResourceContents{
+			ResourceContents: mcp.ResourceContents{
+				URI:      request.Params.URI,
+				MIMEType: "text/plain",
+			},
+			Text: bundle,
+		},
+	}, nil
 }

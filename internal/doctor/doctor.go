@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/arleyS3/phanes-dna/internal/ai"
 	"github.com/arleyS3/phanes-dna/internal/store"
 )
 
@@ -35,15 +34,7 @@ func RunDoctorChecks() {
 		fmt.Printf("  ❌ SQLite Engine Error: %v\n", err)
 	}
 
-	// 3. AI Provider Auto-Detection Check
-	_, provName, err := ai.AutoDetectProvider(ai.Config{})
-	if err == nil {
-		fmt.Printf("  ✅ AI Provider: Active (%s)\n", provName)
-	} else {
-		fmt.Printf("  ⚠️ AI Provider Warning: %v\n", err)
-	}
-
-	// 4. Git Repository & Hooks Check
+	// 3. Git Repository & Hooks Check
 	cwd, _ := os.Getwd()
 	gitDir := filepath.Join(cwd, ".git")
 	if _, err := os.Stat(gitDir); err == nil {
@@ -57,7 +48,7 @@ func RunDoctorChecks() {
 		fmt.Println("  ℹ️ Git Status: Current working directory is not a Git repository root")
 	}
 
-	// 5. Engram Reachability Check
+	// 4. Engram Reachability Check
 	engramPath, err := exec.LookPath("engram")
 	if err == nil {
 		fmt.Printf("  ✅ Engram Memory: Installed at %s\n", engramPath)

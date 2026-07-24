@@ -222,201 +222,6 @@ func (s *Store) GetIndexedFilesMap(ctx context.Context, projectID int64) (map[st
 	return res, rows.Err()
 }
 
-// ResolveDependencies parses symbol references across files and stores them in the dependencies table.
-func (s *Store) ResolveDependencies(ctx context.Context, projectID int64) error {
-	// 1. Get project root path
-	var rootPath string
-	err := s.db.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id = ?", projectID).Scan(&rootPath)
-	if err != nil {
-		return fmt.Errorf("get project root for dependencies: %w", err)
-	}
-
-	// 2. Clear existing dependencies for this project
-	_, err = s.db.ExecContext(ctx, `
-		DELETE FROM dependencies 
-		WHERE src_node_id IN (
-			SELECT id FROM ast_nodes WHERE file_id IN (
-				SELECT id FROM source_files WHERE project_id = ?
-			)
-		)`, projectID)
-	if err != nil {
-		return fmt.Errorf("clear dependencies: %w", err)
-	}
-
-	// 3. Query all source files for the project
-	type fileRecord struct {
-		id      int64
-		relPath string
-	}
-	rowsFiles, err := s.db.QueryContext(ctx, "SELECT id, rel_path FROM source_files WHERE project_id = ?", projectID)
-	if err != nil {
-		return fmt.Errorf("query files for dependencies: %w", err)
-	}
-	defer rowsFiles.Close()
-
-	var files []fileRecord
-	for rowsFiles.Next() {
-		var f fileRecord
-		if err := rowsFiles.Scan(&f.id, &f.relPath); err == nil {
-			files = append(files, f)
-		}
-	}
-	rowsFiles.Close()
-
-	// 4. Cache file lines and load their AST nodes sorted descending by start_line
-	type dbASTNode struct {
-		id        int64
-		nodeType  string
-		name      string
-		startLine int
-	}
-
-	type fileCache struct {
-		id    int64
-		lines []string
-		nodes []dbASTNode
-	}
-
-	caches := make(map[int64]*fileCache)
-
-	for _, f := range files {
-		fullPath := filepath.Join(rootPath, f.relPath)
-		content, err := os.ReadFile(fullPath)
-		if err != nil {
-			continue // skip unreadable files
-		}
-		lines := strings.Split(string(content), "\n")
-
-		// Query AST nodes for this file
-		rowsNodes, err := s.db.QueryContext(ctx, 
-			"SELECT id, node_type, name, start_line FROM ast_nodes WHERE file_id = ? ORDER BY start_line DESC", f.id)
-		if err != nil {
-			continue
-		}
-
-		var nodes []dbASTNode
-		for rowsNodes.Next() {
-			var n dbASTNode
-			if err := rowsNodes.Scan(&n.id, &n.nodeType, &n.name, &n.startLine); err == nil {
-				nodes = append(nodes, n)
-			}
-		}
-		rowsNodes.Close()
-
-		caches[f.id] = &fileCache{
-			id:    f.id,
-			lines: lines,
-			nodes: nodes,
-		}
-	}
-
-	// 5. Query all potential definition nodes (symbols) in the project
-	// Types: struct_or_interface, class, function, method
-	rowsDefs, err := s.db.QueryContext(ctx, `
-		SELECT id, file_id, node_type, name, start_line 
-		FROM ast_nodes 
-		WHERE file_id IN (SELECT id FROM source_files WHERE project_id = ?)
-		  AND node_type IN ('struct_or_interface', 'class', 'function', 'method')`, projectID)
-	if err != nil {
-		return fmt.Errorf("query definitions: %w", err)
-	}
-	defer rowsDefs.Close()
-
-	var defs []struct {
-		id        int64
-		fileID    int64
-		nodeType  string
-		name      string
-		startLine int
-	}
-	for rowsDefs.Next() {
-		var d struct {
-			id        int64
-			fileID    int64
-			nodeType  string
-			name      string
-			startLine int
-		}
-		if err := rowsDefs.Scan(&d.id, &d.fileID, &d.nodeType, &d.name, &d.startLine); err == nil {
-			// Clean name if Go/Java specific prefixes exist
-			cleanName := d.name
-			if strings.HasPrefix(cleanName, "Method:") {
-				cleanName = strings.TrimPrefix(cleanName, "Method:")
-			}
-			if strings.HasPrefix(cleanName, "Constructor:") {
-				cleanName = strings.TrimPrefix(cleanName, "Constructor:")
-			}
-			if len(cleanName) >= 3 {
-				d.name = cleanName
-				defs = append(defs, d)
-			}
-		}
-	}
-	rowsDefs.Close()
-
-	// 6. Trace occurrences of definitions in other files
-	// To avoid duplicates
-	type depKey struct {
-		src int64
-		tgt int64
-	}
-	seenDeps := make(map[depKey]bool)
-
-	// Prepare statements outside loop for performance
-	stmt, err := s.db.PrepareContext(ctx, "INSERT INTO dependencies(src_node_id, tgt_node_id, dep_type) VALUES(?, ?, ?)")
-	if err != nil {
-		return fmt.Errorf("prepare dep insert: %w", err)
-	}
-	defer stmt.Close()
-
-	for _, def := range defs {
-		// Compile regex for word boundary
-		pattern := `\b` + regexp.QuoteMeta(def.name) + `\b`
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			continue
-		}
-
-		for otherFileID, cache := range caches {
-			// Skip references in the same file
-			if otherFileID == def.fileID {
-				continue
-			}
-
-			// Scan file lines for occurrences
-			for lineIdx, line := range cache.lines {
-				lineNum := lineIdx + 1
-
-				if re.MatchString(line) {
-					// Find enclosing node in this file
-					var enclosingID int64 = 0
-					for _, node := range cache.nodes {
-						if node.startLine <= lineNum {
-							enclosingID = node.id
-							break
-						}
-					}
-
-					// If we found an enclosing node, record the dependency
-					if enclosingID > 0 {
-						key := depKey{src: enclosingID, tgt: def.id}
-						if !seenDeps[key] {
-							seenDeps[key] = true
-							depType := "uses"
-							if def.nodeType == "function" || def.nodeType == "method" {
-								depType = "calls"
-							}
-							_, _ = stmt.ExecContext(ctx, enclosingID, def.id, depType)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	return nil
-}
-
 // ---------------------------------------------------------------------------
 // ASTNodes
 // ---------------------------------------------------------------------------
@@ -620,6 +425,10 @@ func (s *Store) GetViolations(ctx context.Context) ([]*dna.Violation, error) {
 			if errEmoji := s.AuditNoEmojisInComments(ctx, p.ID); errEmoji != nil {
 				fmt.Fprintf(os.Stderr, "  ⚠️ Emoji audit failed for project %d: %v\n", p.ID, errEmoji)
 			}
+
+			if errHealth := s.AuditCodeHealth(ctx, p.ID); errHealth != nil {
+				fmt.Fprintf(os.Stderr, "  ⚠️ Code health audit failed for project %d: %v\n", p.ID, errHealth)
+			}
 		}
 	}
 
@@ -691,7 +500,7 @@ func (s *Store) AuditArchitecture(ctx context.Context, projectID int64) error {
 		if err := rowsFiles.Scan(&f.id, &f.relPath, &f.layer); err != nil {
 			return err
 		}
-		
+
 		// Infer language from file extension
 		ext := filepath.Ext(f.relPath)
 		if ext == ".go" {
@@ -767,7 +576,7 @@ func (s *Store) AuditArchitecture(ctx context.Context, projectID int64) error {
 					if hasRule && !r.allowed {
 						recommendation := fmt.Sprintf("Capa '%s' tiene prohibido importar '%s' (violación en %s hacia %s).", f.layer, otherF.layer, f.relPath, otherF.relPath)
 						ruleRef := fmt.Sprintf("%s-imports-%s", f.layer, otherF.layer)
-						
+
 						_, _ = s.db.ExecContext(ctx,
 							`INSERT INTO violations(file, line, from_class, to_class, severity, rule_ref, recommendation)
 							 VALUES(?, ?, ?, ?, ?, ?, ?)`,

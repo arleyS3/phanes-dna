@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -181,8 +182,65 @@ func UninstallHooks(gitDir string) error {
 	return nil
 }
 
+// ScopeLayerContext carries pre-resolved commit-diff information for the
+// optional scope-vs-layer cross-check performed by ValidateCommitMessageFromFile.
+//
+// FileLayers holds an already-resolved file -> architectural layer mapping
+// (typically produced by store.GetFileLayers from a live *store.Store) so
+// that this package stays free of any live database dependency and remains
+// unit-testable without a SQLite fixture. Callers (e.g. cmd/phanes-dna) are
+// responsible for computing ChangedFiles via `git diff` and resolving
+// FileLayers before constructing this struct.
+type ScopeLayerContext struct {
+	ChangedFiles []string
+	FileLayers   map[string]string
+}
+
+// checkScopeVsLayer compares the declared Conventional Commit scope against
+// the architectural layer(s) of the files changed in the commit's diff.
+//
+// It never returns a blocking error for a mismatch — only a warning string
+// describing it. It returns an empty warning (and no error) when:
+//   - ctx is nil (no diff/layer context available)
+//   - scope is empty (no scope declared in the commit message)
+//   - none of the changed files have a resolved layer
+//   - the declared scope matches at least one detected layer
+func checkScopeVsLayer(scope string, ctx *ScopeLayerContext) (string, error) {
+	if ctx == nil || scope == "" {
+		return "", nil
+	}
+
+	detectedLayers := make(map[string]bool)
+	for _, f := range ctx.ChangedFiles {
+		if layer, ok := ctx.FileLayers[f]; ok && layer != "" {
+			detectedLayers[layer] = true
+		}
+	}
+
+	if len(detectedLayers) == 0 {
+		return "", nil
+	}
+
+	if detectedLayers[scope] {
+		return "", nil
+	}
+
+	layers := make([]string, 0, len(detectedLayers))
+	for l := range detectedLayers {
+		layers = append(layers, l)
+	}
+	sort.Strings(layers)
+
+	return fmt.Sprintf(
+		"commit scope '%s' does not match the detected layer(s) of changed files: %s",
+		scope, strings.Join(layers, ", "),
+	), nil
+}
+
 // ValidateCommitMessageFromFile lee un mensaje de commit desde un archivo y lo valida contra las reglas de PHANES_RULES.md.
-func ValidateCommitMessageFromFile(msgFilePath string, rulesFilePath string) error {
+// layerCtx is optional (nil-safe): when provided, it enables a non-blocking
+// scope-vs-layer cross-check; when nil, that cross-check is skipped silently.
+func ValidateCommitMessageFromFile(msgFilePath string, rulesFilePath string, layerCtx *ScopeLayerContext) error {
 	msgBytes, err := os.ReadFile(msgFilePath)
 	if err != nil {
 		return fmt.Errorf("read commit message file: %w", err)
@@ -260,7 +318,27 @@ func ValidateCommitMessageFromFile(msgFilePath string, rulesFilePath string) err
 		}
 	}
 
+	// 3. Optional, non-blocking cross-check: declared scope vs. changed files' layer(s).
+	// Skips silently when layerCtx is nil or no scope was declared in the message.
+	if scope := extractConventionalCommitScope(msg); scope != "" {
+		if warning, errCheck := checkScopeVsLayer(scope, layerCtx); errCheck == nil && warning != "" {
+			fmt.Printf("⚠️  Phanes DNA: %s\n", warning)
+		}
+	}
+
 	return nil
+}
+
+// extractConventionalCommitScope returns the scope declared in a Conventional
+// Commit message (e.g. "store" from "fix(store): ..."), or "" if the message
+// has no parenthesized scope.
+func extractConventionalCommitScope(msg string) string {
+	re := regexp.MustCompile(`^[a-zA-Z]+\(([a-zA-Z0-9_.-]+)\):`)
+	match := re.FindStringSubmatch(msg)
+	if len(match) < 2 {
+		return ""
+	}
+	return match[1]
 }
 
 // ValidateCommitSha valida el mensaje de un commit ya registrado por su SHA contra las convenciones en PHANES_RULES.md.
@@ -283,5 +361,5 @@ func ValidateCommitSha(sha string, rulesFilePath string) error {
 		return err
 	}
 
-	return ValidateCommitMessageFromFile(tmpFile.Name(), rulesFilePath)
+	return ValidateCommitMessageFromFile(tmpFile.Name(), rulesFilePath, nil)
 }

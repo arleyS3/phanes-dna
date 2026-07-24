@@ -72,7 +72,7 @@ func InstallMCPConfig(target string) error {
 			agents["phanes-architect"] = map[string]any{
 				"description": "Resident Software Architect using Phanes DNA to audit layers and guide onboarding",
 				"mode":        "subagent",
-				"prompt":      "You are the Resident Software Architect agent. Your primary tools are provided by Phanes DNA via MCP. At the very beginning of the session, check if PHANES_RULES.md exists in the project root. If it is missing, proactively warn the user in their language and recommend using the `setup_project_rules` tool to define the rules. If it exists, read it to comply strictly with layer rules and coding conventions. Prioritize using `review_architecture`, `get_project_dna`, and `dev_onboarding` tools. Correct violations immediately.",
+				"prompt":      "You are the Resident Software Architect agent. Your primary tools are provided by Phanes DNA via MCP. At the very beginning of the session, check if PHANES_RULES.md exists in the project root. If it is missing, proactively warn the user in their language and recommend using the `setup_project_rules` tool to define the rules. If it exists, read it to comply strictly with layer rules and coding conventions. Prioritize using `review_architecture` and `get_project_dna` tools. Correct violations immediately.",
 				"tools": map[string]any{
 					"bash":  true,
 					"edit":  true,

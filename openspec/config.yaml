@@ -1,0 +1,50 @@
+# openspec/config.yaml
+schema: spec-driven
+
+context: |
+  Tech stack: Go 1.25.5, module github.com/arleyS3/phanes-dna
+  Architecture: MCP stdio server (mark3labs/mcp-go); internal/store (SQLite, modernc.org/sqlite, zero-CGO);
+    internal/analyzer (multi-stack AST); internal/mcp (tool handlers); internal/githooks; internal/dna (domain models)
+  Testing: go test ./... (table-driven, stdlib testing), go vet ./... as linter, no coverage/formatter gate in CI
+  Style: idiomatic Go, gofmt, Godoc comments on exported symbols, Spanish comments present in some existing files (mixed)
+
+strict_tdd: true
+
+testing:
+  test_command: "go test ./..."
+  lint_command: "go vet ./..."
+  coverage_command: "go test -cover ./..."
+  unit: true
+  integration: false
+  e2e: false
+  coverage_available: true
+  formatter: "gofmt"
+  type_checker: "n/a (Go compiler)"
+
+rules:
+  proposal:
+    - Include rollback plan for risky changes
+    - Explicitly state which existing files/functions are reused vs. newly created
+  specs:
+    - Use Given/When/Then for scenarios
+    - Use RFC 2119 keywords (MUST, SHALL, SHOULD, MAY)
+  design:
+    - Document architecture decisions with rationale
+    - State exact table/schema reuse constraints (no new tables unless justified)
+  tasks:
+    - Group by phase, use hierarchical numbering
+    - Keep tasks completable in one session
+    - Mark TDD tasks as RED before GREEN
+  apply:
+    guidelines:
+      - Follow existing code patterns (see internal/store/sqlite.go Audit* methods)
+      - New store logic that risks growing existing God Objects goes into a new file
+      - Match table-driven test style used in internal/store/sqlite_test.go and internal/analyzer/dependencies_test.go
+    tdd: true
+    test_command: "go test ./..."
+  verify:
+    test_command: "go test ./..."
+    build_command: "go build -o phanes-dna ./cmd/phanes-dna"
+    coverage_threshold: 0
+  archive:
+    - Warn before merging destructive deltas

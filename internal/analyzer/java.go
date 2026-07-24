@@ -98,20 +98,13 @@ func walk(node *sitter.Node, source []byte, file *dna.SourceFile, pkgName *strin
 
 	case "class_declaration", "interface_declaration", "enum_declaration", "record_declaration":
 		name := nodeName(node, source)
-		anns := extractAnnotations(node, source)
 		layer := classifyLayer(name, *pkgName)
 
 		classNode := dna.ASTNode{
-			Type: "class",
-			Name: name,
-			Line: int(node.StartPoint().Row) + 1,
-		}
-		for _, a := range anns {
-			classNode.Children = append(classNode.Children, dna.ASTNode{
-				Type: "annotation",
-				Name: a,
-				Line: int(node.StartPoint().Row) + 1,
-			})
+			Type:     "class",
+			Name:     name,
+			Line:     int(node.StartPoint().Row) + 1,
+			Children: classChildren(node, source),
 		}
 
 		file.AST = append(file.AST, classNode)
@@ -132,39 +125,23 @@ func walk(node *sitter.Node, source []byte, file *dna.SourceFile, pkgName *strin
 		if node.Type() == "constructor_declaration" {
 			mtype = "constructor"
 		}
-		name := nodeName(node, source)
-		anns := extractAnnotations(node, source)
-		methodNode := dna.ASTNode{
-			Type: mtype,
-			Name: name,
-			Line: int(node.StartPoint().Row) + 1,
-		}
-		for _, a := range anns {
-			methodNode.Children = append(methodNode.Children, dna.ASTNode{
-				Type: "annotation",
-				Name: a,
-				Line: int(node.StartPoint().Row) + 1,
-			})
-		}
-		file.AST = append(file.AST, methodNode)
+		file.AST = append(file.AST, dna.ASTNode{
+			Type:     mtype,
+			Name:     nodeName(node, source),
+			Line:     int(node.StartPoint().Row) + 1,
+			Children: methodChildren(node, source, mtype),
+		})
 
 	case "field_declaration":
 		names := fieldNames(node, source)
-		anns := extractAnnotations(node, source)
+		children := fieldChildren(node, source)
 		for _, fname := range names {
-			fieldNode := dna.ASTNode{
-				Type: "field",
-				Name: fname,
-				Line: int(node.StartPoint().Row) + 1,
-			}
-			for _, a := range anns {
-				fieldNode.Children = append(fieldNode.Children, dna.ASTNode{
-					Type: "annotation",
-					Name: a,
-					Line: int(node.StartPoint().Row) + 1,
-				})
-			}
-			file.AST = append(file.AST, fieldNode)
+			file.AST = append(file.AST, dna.ASTNode{
+				Type:     "field",
+				Name:     fname,
+				Line:     int(node.StartPoint().Row) + 1,
+				Children: children,
+			})
 		}
 	}
 
@@ -193,42 +170,163 @@ func walkBody(node *sitter.Node, source []byte, file *dna.SourceFile) {
 			if child.Type() == "constructor_declaration" {
 				mtype = "constructor"
 			}
-			name := nodeName(child, source)
-			anns := extractAnnotations(child, source)
-			methodNode := dna.ASTNode{
-				Type: mtype,
-				Name: name,
-				Line: int(child.StartPoint().Row) + 1,
-			}
-			for _, a := range anns {
-				methodNode.Children = append(methodNode.Children, dna.ASTNode{
-					Type: "annotation",
-					Name: a,
-					Line: int(child.StartPoint().Row) + 1,
-				})
-			}
-			file.AST = append(file.AST, methodNode)
+			file.AST = append(file.AST, dna.ASTNode{
+				Type:     mtype,
+				Name:     nodeName(child, source),
+				Line:     int(child.StartPoint().Row) + 1,
+				Children: methodChildren(child, source, mtype),
+			})
 
 		case "field_declaration":
 			names := fieldNames(child, source)
-			anns := extractAnnotations(child, source)
+			children := fieldChildren(child, source)
 			for _, fname := range names {
-				fieldNode := dna.ASTNode{
-					Type: "field",
-					Name: fname,
-					Line: int(child.StartPoint().Row) + 1,
-				}
-				for _, a := range anns {
-					fieldNode.Children = append(fieldNode.Children, dna.ASTNode{
-						Type: "annotation",
-						Name: a,
-						Line: int(child.StartPoint().Row) + 1,
-					})
-				}
-				file.AST = append(file.AST, fieldNode)
+				file.AST = append(file.AST, dna.ASTNode{
+					Type:     "field",
+					Name:     fname,
+					Line:     int(child.StartPoint().Row) + 1,
+					Children: children,
+				})
 			}
 		}
 	}
+}
+
+// classChildren collects a type declaration's annotations and supertypes.
+func classChildren(node *sitter.Node, source []byte) []dna.ASTNode {
+	line := int(node.StartPoint().Row) + 1
+	children := annotationChildren(node, source, line)
+
+	for i := 0; i < int(node.ChildCount()); i++ {
+		child := node.Child(i)
+		switch child.Type() {
+		case "superclass":
+			for _, t := range typeNamesIn(child, source) {
+				children = append(children, dna.ASTNode{Type: dna.ChildExtends, Name: t, Line: line})
+			}
+		case "super_interfaces":
+			for _, t := range typeNamesIn(child, source) {
+				children = append(children, dna.ASTNode{Type: dna.ChildImplements, Name: t, Line: line})
+			}
+		case "extends_interfaces":
+			// `interface A extends B` — modelled as extends, like class inheritance.
+			for _, t := range typeNamesIn(child, source) {
+				children = append(children, dna.ASTNode{Type: dna.ChildExtends, Name: t, Line: line})
+			}
+		}
+	}
+	return children
+}
+
+// methodChildren collects a method/constructor's annotations, parameter types and
+// return type. Constructors have no return type.
+func methodChildren(node *sitter.Node, source []byte, kind string) []dna.ASTNode {
+	line := int(node.StartPoint().Row) + 1
+	children := annotationChildren(node, source, line)
+
+	for _, p := range paramTypes(node, source) {
+		children = append(children, dna.ASTNode{Type: dna.ChildParam, Name: p, Line: line})
+	}
+
+	if kind != "constructor" {
+		if ret := returnType(node, source); ret != "" {
+			children = append(children, dna.ASTNode{Type: dna.ChildReturns, Name: ret, Line: line})
+		}
+	}
+	return children
+}
+
+// fieldChildren collects a field declaration's annotations and declared type.
+func fieldChildren(node *sitter.Node, source []byte) []dna.ASTNode {
+	line := int(node.StartPoint().Row) + 1
+	children := annotationChildren(node, source, line)
+
+	for i := 0; i < int(node.ChildCount()); i++ {
+		child := node.Child(i)
+		if isJavaTypeNode(child.Type()) {
+			children = append(children, dna.ASTNode{
+				Type: dna.ChildFieldType,
+				Name: extractContent(child, source),
+				Line: line,
+			})
+			break
+		}
+	}
+	return children
+}
+
+func annotationChildren(node *sitter.Node, source []byte, line int) []dna.ASTNode {
+	var children []dna.ASTNode
+	for _, a := range extractAnnotations(node, source) {
+		children = append(children, dna.ASTNode{Type: dna.ChildAnnotation, Name: a, Line: line})
+	}
+	return children
+}
+
+// isJavaTypeNode reports whether a tree-sitter-java node denotes a type reference.
+func isJavaTypeNode(nodeType string) bool {
+	switch nodeType {
+	case "type_identifier", "scoped_type_identifier", "generic_type", "array_type",
+		"integral_type", "floating_point_type", "boolean_type", "void_type":
+		return true
+	}
+	return false
+}
+
+// typeNamesIn returns every type reference directly or indirectly held by a
+// superclass / super_interfaces / type_list wrapper node.
+func typeNamesIn(node *sitter.Node, source []byte) []string {
+	var out []string
+	for i := 0; i < int(node.ChildCount()); i++ {
+		child := node.Child(i)
+		switch {
+		case isJavaTypeNode(child.Type()):
+			out = append(out, extractContent(child, source))
+		case child.Type() == "type_list":
+			out = append(out, typeNamesIn(child, source)...)
+		}
+	}
+	return out
+}
+
+// paramTypes returns the declared types of a declaration's formal parameters.
+func paramTypes(node *sitter.Node, source []byte) []string {
+	var out []string
+	for i := 0; i < int(node.ChildCount()); i++ {
+		child := node.Child(i)
+		if child.Type() != "formal_parameters" {
+			continue
+		}
+		for j := 0; j < int(child.ChildCount()); j++ {
+			param := child.Child(j)
+			if param.Type() != "formal_parameter" && param.Type() != "spread_parameter" {
+				continue
+			}
+			for k := 0; k < int(param.ChildCount()); k++ {
+				if isJavaTypeNode(param.Child(k).Type()) {
+					out = append(out, extractContent(param.Child(k), source))
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+// returnType returns a method's declared return type: the last type node that
+// appears before the method name identifier.
+func returnType(node *sitter.Node, source []byte) string {
+	last := ""
+	for i := 0; i < int(node.ChildCount()); i++ {
+		child := node.Child(i)
+		if child.Type() == "identifier" {
+			break
+		}
+		if isJavaTypeNode(child.Type()) {
+			last = extractContent(child, source)
+		}
+	}
+	return last
 }
 
 // extractContent returns the full text of a node trimmed of whitespace.

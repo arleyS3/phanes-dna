@@ -62,5 +62,19 @@ func ServeStdio(st *store.Store, projectID int64) error {
 	)
 	s.AddTool(toolValidate, handlers.HandleValidateCode)
 
+	// Tool 8: get_context_telepathy
+	toolTelepathy := mcp.NewTool("get_context_telepathy",
+		mcp.WithDescription("Get the pre-warmed predictive context bundle for the currently active file in the editor"),
+		mcp.WithString("active_file", mcp.Required(), mcp.Description("The relative file path of the currently active editor file")),
+	)
+	s.AddTool(toolTelepathy, handlers.HandleGetContextTelepathy)
+
+	// Resource 1: telepathy://context
+	resTelepathy := mcp.NewResource("telepathy://context", "Latest Predictive Context",
+		mcp.WithMIMEType("text/plain"),
+		mcp.WithResourceDescription("Returns the pre-warmed Caveman bundle of the class/struct most likely to be queried next based on real-time editor mutations"),
+	)
+	s.AddResource(resTelepathy, handlers.HandleReadTelepathyContext)
+
 	return server.ServeStdio(s)
 }

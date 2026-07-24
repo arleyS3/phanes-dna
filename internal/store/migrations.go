@@ -13,6 +13,8 @@ type migration struct {
 
 var migrations = []migration{
 	{version: 1, apply: migration001},
+	{version: 2, apply: migration002},
+	{version: 3, apply: migration003},
 }
 
 func (s *Store) migrate() error {
@@ -129,6 +131,46 @@ func migration001(tx *sql.Tx) error {
 	for _, stmt := range stmts {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("exec: %s: %w", stmt[:60], err)
+		}
+	}
+	return nil
+}
+
+// migration002 adds edge confidence to the dependency graph. Additive on purpose:
+// existing rows keep working and inherit confidence 1.0, so no down-migration is
+// required (see openspec/changes/context-telepathy-foundation/design.md, ADR 6).
+func migration002(tx *sql.Tx) error {
+	stmts := []string{
+		`ALTER TABLE dependencies ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0`,
+		`CREATE INDEX IF NOT EXISTS idx_dependencies_type ON dependencies(dep_type)`,
+	}
+
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("exec: %s: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+// migration003 creates the predicted_bundles table for caching context telepathy.
+func migration003(tx *sql.Tx) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS predicted_bundles (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			project_id    INTEGER NOT NULL,
+			trigger_file  TEXT NOT NULL,
+			bundle_text   TEXT NOT NULL,
+			updated_at    TEXT NOT NULL,
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+			UNIQUE(project_id, trigger_file)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_predicted_bundles_trigger ON predicted_bundles(project_id, trigger_file)`,
+	}
+
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("exec: %s: %w", stmt, err)
 		}
 	}
 	return nil

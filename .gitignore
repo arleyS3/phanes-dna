@@ -10,12 +10,17 @@
 *.db
 *.db-journal
 *.db-wal
+*.db-shm
 *.dna
 
 # Temporary and Scratch files
 scratch/
 tmp/
 sample-js/
+
+# Local tooling caches
+.atl/
+.codegraph/
 
 # IDE & OS files
 .DS_Store
