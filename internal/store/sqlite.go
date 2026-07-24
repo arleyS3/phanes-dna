@@ -1347,3 +1347,40 @@ func (s *Store) GetImpactRadius(ctx context.Context, symbol string, levels int) 
 
 	return results, nil
 }
+
+// SearchText performs a simple word-matching text search over chunks and returns matching records.
+func (s *Store) SearchText(ctx context.Context, query string, topK int) ([]*dna.Chunk, error) {
+	words := strings.Fields(query)
+	if len(words) == 0 {
+		return nil, nil
+	}
+
+	var clauses []string
+	var args []any
+	for _, w := range words {
+		clauses = append(clauses, "c.content LIKE ?")
+		args = append(args, "%"+w+"%")
+	}
+	sqlQuery := `
+		SELECT c.chunk_idx, c.content, sf.rel_path 
+		FROM chunks c
+		JOIN source_files sf ON c.file_id = sf.id
+		WHERE ` + strings.Join(clauses, " AND ") + ` 
+		LIMIT ?`
+	args = append(args, topK)
+
+	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var chunks []*dna.Chunk
+	for rows.Next() {
+		var c dna.Chunk
+		if err := rows.Scan(&c.StartLine, &c.Content, &c.FilePath); err == nil {
+			chunks = append(chunks, &c)
+		}
+	}
+	return chunks, rows.Err()
+}

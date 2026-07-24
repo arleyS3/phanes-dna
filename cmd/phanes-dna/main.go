@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,15 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arleyS3/phanes-dna/internal/ai"
 	"github.com/arleyS3/phanes-dna/internal/analyzer"
 	"github.com/arleyS3/phanes-dna/internal/dna"
 	"github.com/arleyS3/phanes-dna/internal/doctor"
-	"github.com/arleyS3/phanes-dna/internal/gitflow"
 	"github.com/arleyS3/phanes-dna/internal/githooks"
 	"github.com/arleyS3/phanes-dna/internal/mcp"
-	"github.com/arleyS3/phanes-dna/internal/onboard"
-	"github.com/arleyS3/phanes-dna/internal/generator"
 	"github.com/arleyS3/phanes-dna/internal/setup"
 	"github.com/arleyS3/phanes-dna/internal/store"
 	"github.com/arleyS3/phanes-dna/internal/tui"
@@ -50,29 +45,13 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Serve & doctor handle output themselves
-	if command != "serve" && command != "doctor" {
-		_, provName, err := ai.AutoDetectProvider(ai.Config{})
-		if err != nil {
-			fmt.Printf("⚠️ Provider auto-detection warning: %v (continuing with offline mode)\n", err)
-		} else {
-			fmt.Printf("🤖 Connected to AI Provider: %s\n", provName)
-		}
-	}
-
 	switch command {
 	case "analyze":
 		runAnalyze(st)
 	case "serve":
-		prov, _, _ := ai.AutoDetectProvider(ai.Config{})
-		runServe(st, prov)
+		runServe(st)
 	case "review":
 		runReview(st)
-	case "onboard":
-		prov, _, _ := ai.AutoDetectProvider(ai.Config{})
-		runOnboard(st, prov)
-	case "generate":
-		runGenerate()
 	case "graph":
 		runGraph(st)
 	case "setup":
@@ -106,9 +85,6 @@ func main() {
 		os.Exit(0)
 	case "hooks":
 		runHooks()
-	case "commit":
-		prov, _, _ := ai.AutoDetectProvider(ai.Config{})
-		runCommit(prov)
 	case "doctor":
 		doctor.RunDoctorChecks()
 	case "tui":
@@ -118,7 +94,7 @@ func main() {
 			main()
 		}
 	case "version":
-		fmt.Println("phanes-dna v0.5.0 (Dev Onboarding Agent + Multi-Stack)")
+		fmt.Println("phanes-dna v0.5.0 (AI Agent Support + Call Graph)")
 	default:
 		printUsage()
 		os.Exit(1)
@@ -265,7 +241,7 @@ func runAnalyze(st *store.Store) {
 	fmt.Printf("✅ Analysis complete. Indexed %d multi-stack source files into project ID %d.\n", filesCount, projID)
 }
 
-func runServe(st *store.Store, prov ai.Provider) {
+func runServe(st *store.Store) {
 	ctx := context.Background()
 	projects, err := st.ListProjects(ctx)
 	var projID int64 = 1
@@ -273,7 +249,7 @@ func runServe(st *store.Store, prov ai.Provider) {
 		projID = projects[0].ID
 	}
 
-	if err := mcp.ServeStdio(st, prov, projID); err != nil {
+	if err := mcp.ServeStdio(st, projID); err != nil {
 		fmt.Fprintf(os.Stderr, "MCP server stopped: %v\n", err)
 		os.Exit(1)
 	}
@@ -320,33 +296,7 @@ func runReview(st *store.Store) {
 	}
 }
 
-func runOnboard(st *store.Store, prov ai.Provider) {
-	ctx := context.Background()
-	projects, err := st.ListProjects(ctx)
-	var projID int64 = 1
-	if err == nil && len(projects) > 0 {
-		projID = projects[0].ID
-	}
 
-	topic := ""
-	if len(os.Args) > 2 {
-		topic = strings.Join(os.Args[2:], " ")
-	} else {
-		fmt.Print("❓ Enter your onboarding question or topic (e.g. 'How to add a new endpoint?'): ")
-		reader := bufio.NewReader(os.Stdin)
-		topic, _ = reader.ReadString('\n')
-		topic = strings.TrimSpace(topic)
-	}
-
-	fmt.Println("🎓 Generating Dev Onboarding Guide...")
-	guide, err := onboard.GenerateOnboardingGuide(ctx, st, prov, projID, topic)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Onboarding guide error: %v\n", err)
-		os.Exit(1)
-	}
-
-	fmt.Println("\n" + guide)
-}
 
 
 
@@ -403,35 +353,7 @@ func runHooks() {
 	}
 }
 
-func runCommit(prov ai.Provider) {
-	fs := flag.NewFlagSet("commit", flag.ExitOnError)
-	lang := fs.String("lang", "auto", "Target language for commit message (es, en, pt, auto)")
-	if len(os.Args) > 2 {
-		fs.Parse(os.Args[2:])
-	}
 
-	ctx := context.Background()
-	commitMsg, err := gitflow.GenerateConventionalCommit(ctx, prov, *lang)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error generating commit message: %v\n", err)
-		os.Exit(1)
-	}
-
-	fmt.Printf("💡 Generated Conventional Commit:\n   \033[1;32m%s\033[0m\n", commitMsg)
-}
-
-func runGenerate() {
-	if len(os.Args) < 3 {
-		fmt.Println("Usage: phanes-dna generate <feature_name>")
-		os.Exit(1)
-	}
-
-	featureName := os.Args[2]
-	if err := generator.GenerateScaffolding(featureName); err != nil {
-		fmt.Fprintf(os.Stderr, "Scaffolding generation failed: %v\n", err)
-		os.Exit(1)
-	}
-}
 
 // runGraph genera y guarda el diagrama de arquitectura interactivo (Mermaid) de las dependencias.
 func runGraph(st *store.Store) {

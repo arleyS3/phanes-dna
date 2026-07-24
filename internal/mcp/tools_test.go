@@ -16,7 +16,7 @@ func TestHandleGetProjectDNA_EmptyQuery(t *testing.T) {
 	}
 	defer st.Close()
 
-	handlers := NewDNAHandlers(st, nil, 1)
+	handlers := NewDNAHandlers(st, 1)
 	req := mcp.CallToolRequest{}
 	req.Params.Name = "get_project_dna"
 	req.Params.Arguments = map[string]any{}
@@ -38,7 +38,7 @@ func TestHandleReviewArchitecture_NoViolations(t *testing.T) {
 	}
 	defer st.Close()
 
-	handlers := NewDNAHandlers(st, nil, 1)
+	handlers := NewDNAHandlers(st, 1)
 	req := mcp.CallToolRequest{}
 	req.Params.Name = "review_architecture"
 
@@ -67,7 +67,7 @@ func TestHandleReviewArchitecture_WithViolations(t *testing.T) {
 		Message:  "Service layer cannot depend directly on Controller layer",
 	})
 
-	handlers := NewDNAHandlers(st, nil, 1)
+	handlers := NewDNAHandlers(st, 1)
 	req := mcp.CallToolRequest{}
 	req.Params.Name = "review_architecture"
 

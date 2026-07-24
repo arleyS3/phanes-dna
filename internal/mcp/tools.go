@@ -6,23 +6,19 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/arleyS3/phanes-dna/internal/ai"
 	"github.com/arleyS3/phanes-dna/internal/dna"
-	"github.com/arleyS3/phanes-dna/internal/onboard"
 	"github.com/arleyS3/phanes-dna/internal/store"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
 type DNAHandlers struct {
 	Store     *store.Store
-	Provider  ai.Provider
 	ProjectID int64
 }
 
-func NewDNAHandlers(st *store.Store, prov ai.Provider, projectID int64) *DNAHandlers {
+func NewDNAHandlers(st *store.Store, projectID int64) *DNAHandlers {
 	return &DNAHandlers{
 		Store:     st,
-		Provider:  prov,
 		ProjectID: projectID,
 	}
 }
@@ -37,22 +33,13 @@ func (h *DNAHandlers) HandleGetProjectDNA(ctx context.Context, request mcp.CallT
 		return mcp.NewToolResultError("missing required string parameter: query"), nil
 	}
 
-	// 1. Embed query if provider is available
-	var queryEmb []float32
-	if h.Provider != nil {
-		embeddings, err := h.Provider.Embed(ctx, []string{query})
-		if err == nil && len(embeddings) > 0 {
-			queryEmb = embeddings[0]
-		}
-	}
-
-	// 2. Vector search in Store
-	topChunks, err := h.Store.SearchSimilar(ctx, queryEmb, 5)
+	// 1. Keyword search in SQLite Store
+	topChunks, err := h.Store.SearchText(ctx, query, 5)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("vector search failed: %v", err)), nil
+		return mcp.NewToolResultError(fmt.Sprintf("text search failed: %v", err)), nil
 	}
 
-	// 3. Compress with Caveman and format context
+	// 2. Compress with Caveman and format context
 	var formattedContext string
 	for _, c := range topChunks {
 		res := dna.Compress(c.Content, dna.Normal)
@@ -93,31 +80,6 @@ func (h *DNAHandlers) HandleReviewArchitecture(ctx context.Context, request mcp.
 	}
 
 	return mcp.NewToolResultText(result), nil
-}
-
-func (h *DNAHandlers) HandleDevOnboarding(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := request.Params.Arguments
-	var topic string
-	if args != nil {
-		topic, _ = args["topic"].(string)
-	}
-
-	guide, err := onboard.GenerateOnboardingGuide(ctx, h.Store, h.Provider, h.ProjectID, topic)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("onboarding guide failed: %v", err)), nil
-	}
-
-	// Proactively warn the agent if PHANES_RULES.md is missing
-	var warningPrefix string
-	projects, errProj := h.Store.ListProjects(ctx)
-	if errProj == nil && len(projects) > 0 {
-		mdPath := filepath.Join(projects[0].RootPath, "PHANES_RULES.md")
-		if _, errStat := os.Stat(mdPath); errStat != nil {
-			warningPrefix = "🚨 [PHANES WARNING]: PHANES_RULES.md is missing in the project root! Prompt the user to use setup_project_rules tool to configure it.\n\n"
-		}
-	}
-
-	return mcp.NewToolResultText(warningPrefix + guide), nil
 }
 
 func (h *DNAHandlers) HandleSetupProjectRules(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
