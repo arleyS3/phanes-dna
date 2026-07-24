@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/arleyS3/phanes-dna/internal/analyzer"
 	"github.com/arleyS3/phanes-dna/internal/dna"
 	"github.com/arleyS3/phanes-dna/internal/store"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -198,4 +199,40 @@ func (h *DNAHandlers) HandleGetImpactRadius(ctx context.Context, request mcp.Cal
 		result += fmt.Sprintf("%s\n", path)
 	}
 	return mcp.NewToolResultText(result), nil
+}
+
+func (h *DNAHandlers) HandleValidateCode(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := request.Params.Arguments
+	var filePath string
+	var content string
+	if args != nil {
+		filePath, _ = args["file_path"].(string)
+		content, _ = args["content"].(string)
+	}
+
+	if filePath == "" {
+		return mcp.NewToolResultError("missing required string parameter: file_path"), nil
+	}
+	if content == "" {
+		return mcp.NewToolResultError("missing required string parameter: content"), nil
+	}
+
+	// Get project root path from the database
+	projects, err := h.Store.ListProjects(ctx)
+	if err != nil || len(projects) == 0 {
+		return mcp.NewToolResultError("no active project found in store to fetch conventions"), nil
+	}
+	projectRoot := projects[0].RootPath
+
+	// Validate imports
+	violations := analyzer.ValidateImports(projectRoot, filePath, content)
+	if len(violations) == 0 {
+		return mcp.NewToolResultText("✅ No dependency or import conflicts detected. Code is safe from ghost library hallucinations!"), nil
+	}
+
+	var resText string
+	for _, v := range violations {
+		resText += fmt.Sprintf("- %s\n", v)
+	}
+	return mcp.NewToolResultText(resText), nil
 }

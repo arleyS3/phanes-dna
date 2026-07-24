@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -227,5 +229,52 @@ func TestHandleGetProjectDNA_KeywordSearch(t *testing.T) {
 	text := getResultText(res)
 	if !strings.Contains(text, "JWT Authentication token handler") {
 		t.Errorf("expected chunk content in search results, got: %s", text)
+	}
+}
+
+func TestHandleValidateCode(t *testing.T) {
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	tmpDir, err := os.MkdirTemp("", "phanes-mcp-val-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	pomContent := `
+<project>
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.0.5</version>
+    </parent>
+</project>`
+	_ = os.WriteFile(filepath.Join(tmpDir, "pom.xml"), []byte(pomContent), 0644)
+
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: tmpDir})
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "validate_code"
+	req.Params.Arguments = map[string]any{
+		"file_path": "src/main/java/com/example/service/UserService.java",
+		"content":   "import javax.persistence.Entity;\npublic class UserService {}",
+	}
+
+	res, err := handlers.HandleValidateCode(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Errorf("unexpected error result: %s", getResultText(res))
+	}
+	text := getResultText(res)
+	if !strings.Contains(text, "jakarta.persistence") {
+		t.Errorf("expected validation failure recommending jakarta, got: %s", text)
 	}
 }

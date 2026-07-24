@@ -54,5 +54,13 @@ func ServeStdio(st *store.Store, projectID int64) error {
 	)
 	s.AddTool(toolImpact, handlers.HandleGetImpactRadius)
 
+	// Tool 7: validate_code
+	toolValidate := mcp.NewTool("validate_code",
+		mcp.WithDescription("Proactively validate proposed file content and imports (Java, Go, JS/TS) against project dependency constraints before saving to prevent ghost package/library hallucinations"),
+		mcp.WithString("file_path", mcp.Required(), mcp.Description("The destination path of the file to validate")),
+		mcp.WithString("content", mcp.Required(), mcp.Description("The proposed source code content of the file")),
+	)
+	s.AddTool(toolValidate, handlers.HandleValidateCode)
+
 	return server.ServeStdio(s)
 }
