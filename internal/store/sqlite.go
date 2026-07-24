@@ -24,6 +24,11 @@ type Store struct {
 	db *sql.DB
 }
 
+// RawDB returns the underlying *sql.DB instance (mostly for testing).
+func (s *Store) RawDB() *sql.DB {
+	return s.db
+}
+
 // NewStore opens (or creates) a SQLite database at path and runs pending
 // migrations. Use ":memory:" for an ephemeral test database.
 func NewStore(path string) (*Store, error) {

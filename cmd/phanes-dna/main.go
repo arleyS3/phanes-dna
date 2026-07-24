@@ -19,6 +19,7 @@ import (
 	"github.com/arleyS3/phanes-dna/internal/setup"
 	"github.com/arleyS3/phanes-dna/internal/store"
 	"github.com/arleyS3/phanes-dna/internal/tui"
+	"github.com/charmbracelet/huh"
 )
 
 func main() {
@@ -301,7 +302,7 @@ func runReview(st *store.Store) {
 
 
 func runSetup() {
-	target := "all"
+	var target string
 	if len(os.Args) > 2 {
 		target = os.Args[2]
 	}
@@ -314,12 +315,64 @@ func runSetup() {
 		return
 	}
 
-	fmt.Printf("⚙️ Setting up Phanes DNA MCP stdio server for target '%s'...\n", target)
-	if err := setup.InstallMCPConfig(target); err != nil {
-		fmt.Fprintf(os.Stderr, "Setup failed: %v\n", err)
-		os.Exit(1)
+	var selectedAgents []string
+	if target != "" && target != "all" {
+		selectedAgents = []string{target}
+	} else {
+		// Run interactive multiselect TUI
+		var err error
+		selectedAgents, err = runInteractiveAgentSetupTUI()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Setup cancelled or failed: %v\n", err)
+			os.Exit(1)
+		}
 	}
-	fmt.Println("🚀 MCP Setup complete. Restart your AI assistant to auto-discover Phanes DNA tools.")
+
+	if len(selectedAgents) == 0 {
+		fmt.Println("No agents selected. Setup finished.")
+		return
+	}
+
+	for _, agent := range selectedAgents {
+		fmt.Printf("⚙️ Setting up Phanes DNA MCP stdio server for target '%s'...\n", agent)
+		if err := setup.InstallMCPConfig(agent); err != nil {
+			fmt.Fprintf(os.Stderr, "  ❌ Setup failed for %s: %v\n", agent, err)
+		} else {
+			fmt.Printf("  ✅ Setup complete for %s.\n", agent)
+		}
+	}
+	fmt.Println("\n🚀 MCP Setup complete. Restart your AI assistants to auto-discover Phanes DNA tools.")
+}
+
+func runInteractiveAgentSetupTUI() ([]string, error) {
+	var selected []string
+
+	// Default to selecting all of them
+	defaultSelected := []string{"claude", "cursor", "antigravity", "opencode", "amazonq", "kiro"}
+	selected = defaultSelected
+
+	form := huh.NewForm(
+		huh.NewGroup(
+			huh.NewMultiSelect[string]().
+				Title("🧬 Select AI coding agents to install Phanes DNA MCP server").
+				Description("Use Space to toggle selection, Enter to confirm").
+				Options(
+					huh.NewOption("Claude Desktop (claude)", "claude"),
+					huh.NewOption("Cursor Editor (cursor)", "cursor"),
+					huh.NewOption("Antigravity CLI (antigravity)", "antigravity"),
+					huh.NewOption("OpenCode (opencode)", "opencode"),
+					huh.NewOption("Amazon Q (amazonq)", "amazonq"),
+					huh.NewOption("Kiro IDE/CLI (kiro)", "kiro"),
+				).
+				Value(&selected),
+		),
+	)
+
+	err := form.Run()
+	if err != nil {
+		return nil, err
+	}
+	return selected, nil
 }
 
 func runHooks() {
