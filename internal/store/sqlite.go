@@ -11,45 +11,213 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/arleyS3/phanes-dna/internal/dna"
 
+	_ "github.com/lib/pq"
 	_ "modernc.org/sqlite"
 )
 
-// Store wraps a SQLite database with CRUD operations for Phanes DNA models.
+// translatePlaceholders transforms '?' SQL query parameters to Postgres '$N' style
+func translatePlaceholders(query string) string {
+	var sb strings.Builder
+	paramIdx := 1
+	inString := false
+	var escape bool
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		if c == '\'' {
+			if !escape {
+				inString = !inString
+			}
+		}
+		if c == '\\' {
+			escape = !escape
+		} else {
+			escape = false
+		}
+		if c == '?' && !inString {
+			sb.WriteString(fmt.Sprintf("$%d", paramIdx))
+			paramIdx++
+		} else {
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
+}
+
+// queryLoggerDB intercepts queries to translate placeholders for Postgres support
+type queryLoggerDB struct {
+	*sql.DB
+	isPostgres bool
+}
+
+func (db queryLoggerDB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if db.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return db.DB.ExecContext(ctx, query, args...)
+}
+
+func (db queryLoggerDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if db.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return db.DB.QueryContext(ctx, query, args...)
+}
+
+func (db queryLoggerDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if db.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return db.DB.QueryRowContext(ctx, query, args...)
+}
+
+func (db queryLoggerDB) QueryRow(query string, args ...any) *sql.Row {
+	if db.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return db.DB.QueryRow(query, args...)
+}
+
+func (db queryLoggerDB) Exec(query string, args ...any) (sql.Result, error) {
+	if db.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return db.DB.Exec(query, args...)
+}
+
+func (db queryLoggerDB) BeginTx(ctx context.Context, opts *sql.TxOptions) (queryLoggerTx, error) {
+	tx, err := db.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return queryLoggerTx{}, err
+	}
+	return queryLoggerTx{Tx: tx, isPostgres: db.isPostgres}, nil
+}
+
+func (db queryLoggerDB) Begin() (queryLoggerTx, error) {
+	tx, err := db.DB.Begin()
+	if err != nil {
+		return queryLoggerTx{}, err
+	}
+	return queryLoggerTx{Tx: tx, isPostgres: db.isPostgres}, nil
+}
+
+type queryLoggerTx struct {
+	*sql.Tx
+	isPostgres bool
+}
+
+func (tx queryLoggerTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if tx.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return tx.Tx.ExecContext(ctx, query, args...)
+}
+
+func (tx queryLoggerTx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if tx.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return tx.Tx.QueryContext(ctx, query, args...)
+}
+
+func (tx queryLoggerTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if tx.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return tx.Tx.QueryRowContext(ctx, query, args...)
+}
+
+func (tx queryLoggerTx) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	if tx.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return tx.Tx.PrepareContext(ctx, query)
+}
+
+func (tx queryLoggerTx) Exec(query string, args ...any) (sql.Result, error) {
+	if tx.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return tx.Tx.Exec(query, args...)
+}
+
+func (tx queryLoggerTx) QueryRow(query string, args ...any) *sql.Row {
+	if tx.isPostgres {
+		query = translatePlaceholders(query)
+	}
+	return tx.Tx.QueryRow(query, args...)
+}
+
+// Store wraps a database with CRUD operations for Phanes DNA models.
 type Store struct {
-	db *sql.DB
+	db         queryLoggerDB
+	isPostgres bool
 }
 
 // RawDB returns the underlying *sql.DB instance (mostly for testing).
 func (s *Store) RawDB() *sql.DB {
-	return s.db
+	return s.db.DB
 }
 
-// NewStore opens (or creates) a SQLite database at path and runs pending
-// migrations. Use ":memory:" for an ephemeral test database.
-func NewStore(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+// query translates query placeholders if PostgreSQL is active
+func (s *Store) query(q string) string {
+	if s.isPostgres {
+		return translatePlaceholders(q)
+	}
+	return q
+}
+
+// insertAndGetID handles single inserts returning lastInsertId correctly on both backends
+func (s *Store) insertAndGetID(ctx context.Context, query string, args ...any) (int64, error) {
+	if s.isPostgres {
+		pqQuery := translatePlaceholders(query) + " RETURNING id"
+		var id int64
+		err := s.db.DB.QueryRowContext(ctx, pqQuery, args...).Scan(&id)
+		return id, err
+	}
+	res, err := s.db.DB.ExecContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return 0, err
 	}
-	// Sensible pragmas for performance and concurrency.
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
+	return res.LastInsertId()
+}
+
+// NewStore opens (or creates) a SQLite or PostgreSQL database.
+func NewStore(path string) (*Store, error) {
+	var db *sql.DB
+	var err error
+	isPostgres := strings.HasPrefix(path, "postgres://") || strings.HasPrefix(path, "postgresql://")
+
+	if isPostgres {
+		db, err = sql.Open("postgres", path)
+	} else {
+		db, err = sql.Open("sqlite", path)
 	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("%s: %w", p, err)
+	if err != nil {
+		return nil, fmt.Errorf("open db: %w", err)
+	}
+
+	if !isPostgres {
+		// Sensible pragmas for performance and concurrency.
+		pragmas := []string{
+			"PRAGMA journal_mode=WAL",
+			"PRAGMA busy_timeout=5000",
+			"PRAGMA foreign_keys=ON",
+		}
+		for _, p := range pragmas {
+			if _, err := db.Exec(p); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("%s: %w", p, err)
+			}
 		}
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: queryLoggerDB{DB: db, isPostgres: isPostgres}, isPostgres: isPostgres}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
@@ -68,13 +236,9 @@ func (s *Store) Close() error {
 
 // InsertProject stores a project and returns its row ID.
 func (s *Store) InsertProject(ctx context.Context, p *dna.Project) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
+	return s.insertAndGetID(ctx,
 		`INSERT INTO projects(name, root_path, analyzed_at) VALUES(?, ?, ?)`,
 		p.Name, p.RootPath, p.DetectedAt.UTC().Format(time.RFC3339))
-	if err != nil {
-		return 0, fmt.Errorf("insert project: %w", err)
-	}
-	return res.LastInsertId()
 }
 
 // GetProject retrieves a project by ID.
@@ -147,13 +311,9 @@ func (s *Store) InsertSourceFile(ctx context.Context, projectID int64, sf *dna.S
 	if len(sf.Layers) > 0 {
 		layer = sf.Layers[0]
 	}
-	res, err := s.db.ExecContext(ctx,
+	return s.insertAndGetID(ctx,
 		`INSERT INTO source_files(project_id, rel_path, content_hash, package_path, layer) VALUES(?, ?, ?, ?, ?)`,
 		projectID, sf.Path, sf.Hash, "", layer)
-	if err != nil {
-		return 0, fmt.Errorf("insert source_file: %w", err)
-	}
-	return res.LastInsertId()
 }
 
 // GetSourceFilesByProject returns all source files for a given project.
@@ -233,13 +393,9 @@ func (s *Store) InsertASTNode(ctx context.Context, fileID int64, parentID *int64
 		return 0, fmt.Errorf("marshal annotations: %w", err)
 	}
 
-	res, err := s.db.ExecContext(ctx,
+	return s.insertAndGetID(ctx,
 		`INSERT INTO ast_nodes(file_id, parent_id, node_type, name, annotations_json, start_line) VALUES(?, ?, ?, ?, ?, ?)`,
 		fileID, parentID, n.Type, n.Name, string(annJSON), n.Line)
-	if err != nil {
-		return 0, fmt.Errorf("insert ast_node: %w", err)
-	}
-	return res.LastInsertId()
 }
 
 // GetASTNodesByFile returns all AST nodes for a given source file, organised as a flat list.
@@ -271,13 +427,9 @@ func (s *Store) GetASTNodesByFile(ctx context.Context, fileID int64) ([]*dna.AST
 
 // InsertDependency stores a dependency edge between two AST nodes and returns its row ID.
 func (s *Store) InsertDependency(ctx context.Context, d *dna.Dependency) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
+	return s.insertAndGetID(ctx,
 		`INSERT INTO dependencies(src_node_id, tgt_node_id, dep_type) VALUES(?, ?, ?)`,
 		0, 0, d.Type)
-	if err != nil {
-		return 0, fmt.Errorf("insert dependency: %w", err)
-	}
-	return res.LastInsertId()
 }
 
 // GetDependencies returns all stored dependencies.
@@ -310,13 +462,9 @@ func (s *Store) InsertLayerRule(ctx context.Context, r *dna.LayerRule) (int64, e
 	if r.Allowed {
 		allowedInt = 1
 	}
-	res, err := s.db.ExecContext(ctx,
+	return s.insertAndGetID(ctx,
 		`INSERT INTO layer_rules(src_layer, tgt_layer, allowed, severity) VALUES(?, ?, ?, ?)`,
 		r.Layer, r.TargetLayer, allowedInt, r.Severity)
-	if err != nil {
-		return 0, fmt.Errorf("insert layer_rule: %w", err)
-	}
-	return res.LastInsertId()
 }
 
 // GetLayerRules returns all stored layer rules.
@@ -351,13 +499,9 @@ func (s *Store) InsertChunk(ctx context.Context, fileID int64, c *dna.Chunk) (in
 	if len(c.Embedding) > 0 {
 		emb = floatsToBytes(c.Embedding)
 	}
-	res, err := s.db.ExecContext(ctx,
+	return s.insertAndGetID(ctx,
 		`INSERT INTO chunks(file_id, chunk_idx, content, embedding) VALUES(?, ?, ?, ?)`,
 		fileID, c.StartLine, c.Content, emb)
-	if err != nil {
-		return 0, fmt.Errorf("insert chunk: %w", err)
-	}
-	return res.LastInsertId()
 }
 
 // GetChunksByFile returns all chunks for a given file.
@@ -391,13 +535,9 @@ func (s *Store) GetChunksByFile(ctx context.Context, fileID int64) ([]*dna.Chunk
 
 // InsertViolation stores a violation and returns its row ID.
 func (s *Store) InsertViolation(ctx context.Context, v *dna.Violation) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
+	return s.insertAndGetID(ctx,
 		`INSERT INTO violations(file, line, from_class, to_class, severity, rule_ref, recommendation) VALUES(?, ?, ?, ?, ?, ?, ?)`,
 		v.Location, 0, "", "", v.Severity, v.Rule, v.Message)
-	if err != nil {
-		return 0, fmt.Errorf("insert violation: %w", err)
-	}
-	return res.LastInsertId()
 }
 
 // GetViolations returns all stored violations, recalculating active architecture rules first.
@@ -1197,4 +1337,307 @@ func (s *Store) SearchText(ctx context.Context, query string, topK int) ([]*dna.
 		}
 	}
 	return chunks, rows.Err()
+}
+
+// SaveConversationContext saves active file and state metadata for a specific conversation ID.
+func (s *Store) SaveConversationContext(ctx context.Context, conversationID string, lastActiveFile string, stateJSON string) error {
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM conversation_contexts WHERE conversation_id = ?`, conversationID)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO conversation_contexts (conversation_id, last_active_file, state_json, updated_at) VALUES (?, ?, ?, ?)`,
+		conversationID, lastActiveFile, stateJSON, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+// GetConversationContext retrieves conversation metadata.
+func (s *Store) GetConversationContext(ctx context.Context, conversationID string) (string, string, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT last_active_file, state_json FROM conversation_contexts WHERE conversation_id = ?`, conversationID)
+	var activeFile, stateJSON string
+	err := row.Scan(&activeFile, &stateJSON)
+	return activeFile, stateJSON, err
+}
+
+// RecordArchitecturalDecision logs a key architectural decision for a project.
+func (s *Store) RecordArchitecturalDecision(ctx context.Context, projectID int64, conversationID string, decisionText string, tags string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO architectural_decisions (project_id, conversation_id, decision_text, tags, created_at) VALUES (?, ?, ?, ?, ?)`,
+		projectID, conversationID, decisionText, tags, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+// GetArchitecturalDecisions searches for relevant past architectural decisions.
+func (s *Store) GetArchitecturalDecisions(ctx context.Context, projectID int64, query string) ([]string, error) {
+	words := strings.Fields(query)
+	var clauses []string
+	var args []any
+	args = append(args, projectID)
+
+	for _, w := range words {
+		clauses = append(clauses, "decision_text LIKE ?")
+		args = append(args, "%"+w+"%")
+	}
+
+	whereClause := ""
+	if len(clauses) > 0 {
+		whereClause = " AND (" + strings.Join(clauses, " OR ") + ")"
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT decision_text, conversation_id, created_at FROM architectural_decisions WHERE project_id = ?`+whereClause+` ORDER BY created_at DESC LIMIT 10`,
+		args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var decisions []string
+	for rows.Next() {
+		var text, conv, created string
+		if err := rows.Scan(&text, &conv, &created); err == nil {
+			decisions = append(decisions, fmt.Sprintf("[%s] %s (Conversation: %s)", created[:10], text, conv))
+		}
+	}
+	return decisions, rows.Err()
+}
+
+// SourceFileRow maps a subset of the source_files table for checkpoint snapshots.
+type SourceFileRow struct {
+	ID          int64  `json:"id"`
+	RelPath     string `json:"rel_path"`
+	ContentHash string `json:"content_hash"`
+	PackagePath string `json:"package_path"`
+	Layer       string `json:"layer"`
+}
+
+// ASTNodeRow maps a subset of the ast_nodes table for checkpoint snapshots.
+type ASTNodeRow struct {
+	ID              int64  `json:"id"`
+	FileID          int64  `json:"file_id"`
+	ParentID        *int64 `json:"parent_id,omitempty"`
+	NodeType        string `json:"node_type"`
+	Name            string `json:"name"`
+	AnnotationsJSON string `json:"annotations_json"`
+	StartLine       int    `json:"start_line"`
+}
+
+// DependencyRow maps a subset of the dependencies table for checkpoint snapshots.
+type DependencyRow struct {
+	ID         int64   `json:"id"`
+	SrcNodeID  int64   `json:"src_node_id"`
+	TgtNodeID  int64   `json:"tgt_node_id"`
+	DepType    string  `json:"dep_type"`
+	Confidence float64 `json:"confidence"`
+}
+
+// ProjectSnapshot structures the serialization of the graph checkpoint.
+type ProjectSnapshot struct {
+	Files        []SourceFileRow `json:"files"`
+	ASTNodes     []ASTNodeRow    `json:"ast_nodes"`
+	Dependencies []DependencyRow `json:"dependencies"`
+}
+
+// CreateCheckpoint serializes files, ast_nodes, and dependencies to a checkpoint.
+func (s *Store) CreateCheckpoint(ctx context.Context, projectID int64, checkpointName string) error {
+	rowsFiles, err := s.db.QueryContext(ctx, `SELECT id, rel_path, content_hash, package_path, layer FROM source_files WHERE project_id = ?`, projectID)
+	if err != nil {
+		return err
+	}
+	defer rowsFiles.Close()
+
+	var files []SourceFileRow
+	var fileIDs []any
+	for rowsFiles.Next() {
+		var f SourceFileRow
+		if err := rowsFiles.Scan(&f.ID, &f.RelPath, &f.ContentHash, &f.PackagePath, &f.Layer); err == nil {
+			files = append(files, f)
+			fileIDs = append(fileIDs, f.ID)
+		}
+	}
+	rowsFiles.Close()
+
+	var astNodes []ASTNodeRow
+	var dependencies []DependencyRow
+
+	if len(files) > 0 {
+		placeholders := make([]string, len(fileIDs))
+		for i := range fileIDs {
+			placeholders[i] = "?"
+		}
+		inClause := strings.Join(placeholders, ",")
+
+		rowsAST, err := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT id, file_id, parent_id, node_type, name, annotations_json, start_line FROM ast_nodes WHERE file_id IN (%s)`, inClause), fileIDs...)
+		if err != nil {
+			return err
+		}
+		defer rowsAST.Close()
+
+		var astNodeIDs []any
+		for rowsAST.Next() {
+			var n ASTNodeRow
+			var parentVal sql.NullInt64
+			if err := rowsAST.Scan(&n.ID, &n.FileID, &parentVal, &n.NodeType, &n.Name, &n.AnnotationsJSON, &n.StartLine); err == nil {
+				if parentVal.Valid {
+					pid := parentVal.Int64
+					n.ParentID = &pid
+				}
+				astNodes = append(astNodes, n)
+				astNodeIDs = append(astNodeIDs, n.ID)
+			}
+		}
+		rowsAST.Close()
+
+		if len(astNodes) > 0 {
+			astPlaceholders := make([]string, len(astNodeIDs))
+			for i := range astNodeIDs {
+				astPlaceholders[i] = "?"
+			}
+			astInClause := strings.Join(astPlaceholders, ",")
+
+			rowsDeps, err := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT id, src_node_id, tgt_node_id, dep_type, confidence FROM dependencies WHERE src_node_id IN (%s)`, astInClause), astNodeIDs...)
+			if err != nil {
+				return err
+			}
+			defer rowsDeps.Close()
+
+			for rowsDeps.Next() {
+				var d DependencyRow
+				if err := rowsDeps.Scan(&d.ID, &d.SrcNodeID, &d.TgtNodeID, &d.DepType, &d.Confidence); err == nil {
+					dependencies = append(dependencies, d)
+				}
+			}
+			rowsDeps.Close()
+		}
+	}
+
+	snapshot := ProjectSnapshot{
+		Files:        files,
+		ASTNodes:     astNodes,
+		Dependencies: dependencies,
+	}
+
+	snapshotBytes, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM project_checkpoints WHERE project_id = ? AND checkpoint_name = ?`, projectID, checkpointName)
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO project_checkpoints (project_id, checkpoint_name, snapshot_data, created_at) VALUES (?, ?, ?, ?)`,
+		projectID, checkpointName, string(snapshotBytes), time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+// ListCheckpoints lists saved checkpoints.
+func (s *Store) ListCheckpoints(ctx context.Context, projectID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT checkpoint_name FROM project_checkpoints WHERE project_id = ? ORDER BY created_at DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var checkpoints []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err == nil {
+			checkpoints = append(checkpoints, name)
+		}
+	}
+	return checkpoints, rows.Err()
+}
+
+// RestoreCheckpoint deserializes and replaces the project state from a checkpoint.
+func (s *Store) RestoreCheckpoint(ctx context.Context, projectID int64, checkpointName string) error {
+	var snapshotJSON string
+	err := s.db.QueryRowContext(ctx, `SELECT snapshot_data FROM project_checkpoints WHERE project_id = ? AND checkpoint_name = ?`, projectID, checkpointName).Scan(&snapshotJSON)
+	if err != nil {
+		return fmt.Errorf("checkpoint not found: %w", err)
+	}
+
+	var snapshot ProjectSnapshot
+	if err := json.Unmarshal([]byte(snapshotJSON), &snapshot); err != nil {
+		return fmt.Errorf("failed to unmarshal snapshot: %w", err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx, `DELETE FROM source_files WHERE project_id = ?`, projectID)
+	if err != nil {
+		return fmt.Errorf("failed to clean existing source files: %w", err)
+	}
+
+	fileIDMap := make(map[int64]int64)
+	for _, f := range snapshot.Files {
+		newID, err := insertAndGetIDTx(ctx, tx,
+			`INSERT INTO source_files (project_id, rel_path, content_hash, package_path, layer) VALUES (?, ?, ?, ?, ?)`,
+			projectID, f.RelPath, f.ContentHash, f.PackagePath, f.Layer)
+		if err != nil {
+			return fmt.Errorf("failed to restore file %s: %w", f.RelPath, err)
+		}
+		fileIDMap[f.ID] = newID
+	}
+
+	astNodeIDMap := make(map[int64]int64)
+	// AST node insertion pass. We sort by ID to ensure parent nodes are inserted first.
+	sort.Slice(snapshot.ASTNodes, func(i, j int) bool {
+		return snapshot.ASTNodes[i].ID < snapshot.ASTNodes[j].ID
+	})
+
+	for _, n := range snapshot.ASTNodes {
+		newFileID, ok := fileIDMap[n.FileID]
+		if !ok {
+			continue // referenced file was not restored
+		}
+
+		var newParentID *int64
+		if n.ParentID != nil {
+			if npid, ok := astNodeIDMap[*n.ParentID]; ok {
+				newParentID = &npid
+			}
+		}
+
+		newID, err := insertAndGetIDTx(ctx, tx,
+			`INSERT INTO ast_nodes (file_id, parent_id, node_type, name, annotations_json, start_line) VALUES (?, ?, ?, ?, ?, ?)`,
+			newFileID, newParentID, n.NodeType, n.Name, n.AnnotationsJSON, n.StartLine)
+		if err != nil {
+			return fmt.Errorf("failed to restore AST node %s: %w", n.Name, err)
+		}
+		astNodeIDMap[n.ID] = newID
+	}
+
+	for _, d := range snapshot.Dependencies {
+		newSrc, okSrc := astNodeIDMap[d.SrcNodeID]
+		newTgt, okTgt := astNodeIDMap[d.TgtNodeID]
+		if !okSrc || !okTgt {
+			continue // missing referenced node
+		}
+
+		_, err := insertAndGetIDTx(ctx, tx,
+			`INSERT INTO dependencies (src_node_id, tgt_node_id, dep_type, confidence) VALUES (?, ?, ?, ?)`,
+			newSrc, newTgt, d.DepType, d.Confidence)
+		if err != nil {
+			return fmt.Errorf("failed to restore dependency: %w", err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+// insertAndGetIDTx helper for insert operations inside queryLoggerTx transactions
+func insertAndGetIDTx(ctx context.Context, tx queryLoggerTx, query string, args ...any) (int64, error) {
+	if tx.isPostgres {
+		pqQuery := translatePlaceholders(query) + " RETURNING id"
+		var id int64
+		err := tx.QueryRowContext(ctx, pqQuery, args...).Scan(&id)
+		return id, err
+	}
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }

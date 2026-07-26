@@ -2,7 +2,8 @@
 
 ## 1. Layer Dependencies
 <!-- Rules for package imports. Format: `src` cannot/can import `tgt` -->
-<!-- No dependencies restricted -->
+- `domain` cannot import `controller`
+- `repository` cannot import `controller`
 
 ## 2. Code Conventions (LLM Evaluated)
 <!-- Guidelines for code styling and comments -->

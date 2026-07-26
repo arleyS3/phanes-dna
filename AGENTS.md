@@ -27,7 +27,6 @@ Welcome, AI Coding Agent! This document explains the architecture, design princi
 │   ├── mcp/                 # MCP stdio server handlers (get_project_dna, review_architecture, setup_project_rules, get_callers, get_callees, get_impact_radius, validate_code)
 │   ├── setup/                # Auto-configurator for Claude, Cursor, Antigravity, OpenCode
 │   ├── store/               # SQLite database & vector similarity search engine
-│   ├── sync/                # Gzip-compressed .dna bundle import/export engine
 │   └── tui/                 # Interactive CLI terminal UI menu
 ├── scripts/                 # Single-command installers (install.sh, install.ps1)
 ├── README.md                # English documentation & Quick Start

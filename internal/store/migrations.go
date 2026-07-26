@@ -1,20 +1,21 @@
 package store
 
 import (
-	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
 type migration struct {
 	version int
-	apply   func(*sql.Tx) error
+	apply   func(queryLoggerTx, bool) error
 }
 
 var migrations = []migration{
 	{version: 1, apply: migration001},
 	{version: 2, apply: migration002},
 	{version: 3, apply: migration003},
+	{version: 4, apply: migration004},
 }
 
 func (s *Store) migrate() error {
@@ -40,7 +41,7 @@ func (s *Store) migrate() error {
 			if err != nil {
 				return fmt.Errorf("begin tx for migration %d: %w", m.version, err)
 			}
-			if err := m.apply(tx); err != nil {
+			if err := m.apply(tx, s.isPostgres); err != nil {
 				_ = tx.Rollback()
 				return fmt.Errorf("migration %d: %w", m.version, err)
 			}
@@ -57,7 +58,7 @@ func (s *Store) migrate() error {
 	return nil
 }
 
-func migration001(tx *sql.Tx) error {
+func migration001(tx queryLoggerTx, isPostgres bool) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS projects (
 			id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -129,17 +130,18 @@ func migration001(tx *sql.Tx) error {
 	}
 
 	for _, stmt := range stmts {
+		if isPostgres {
+			stmt = strings.ReplaceAll(stmt, "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+			stmt = strings.ReplaceAll(stmt, "BLOB", "BYTEA")
+		}
 		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("exec: %s: %w", stmt[:60], err)
+			return fmt.Errorf("exec: %s: %w", stmt[:30], err)
 		}
 	}
 	return nil
 }
 
-// migration002 adds edge confidence to the dependency graph. Additive on purpose:
-// existing rows keep working and inherit confidence 1.0, so no down-migration is
-// required (see openspec/changes/context-telepathy-foundation/design.md, ADR 6).
-func migration002(tx *sql.Tx) error {
+func migration002(tx queryLoggerTx, isPostgres bool) error {
 	stmts := []string{
 		`ALTER TABLE dependencies ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0`,
 		`CREATE INDEX IF NOT EXISTS idx_dependencies_type ON dependencies(dep_type)`,
@@ -153,8 +155,7 @@ func migration002(tx *sql.Tx) error {
 	return nil
 }
 
-// migration003 creates the predicted_bundles table for caching context telepathy.
-func migration003(tx *sql.Tx) error {
+func migration003(tx queryLoggerTx, isPostgres bool) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS predicted_bundles (
 			id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,6 +169,74 @@ func migration003(tx *sql.Tx) error {
 		`CREATE INDEX IF NOT EXISTS idx_predicted_bundles_trigger ON predicted_bundles(project_id, trigger_file)`,
 	}
 
+	for _, stmt := range stmts {
+		if isPostgres {
+			stmt = strings.ReplaceAll(stmt, "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+		}
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("exec: %s: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+func migration004(tx queryLoggerTx, isPostgres bool) error {
+	var stmts []string
+	if isPostgres {
+		stmts = []string{
+			`CREATE TABLE IF NOT EXISTS conversation_contexts (
+				conversation_id TEXT PRIMARY KEY,
+				last_active_file TEXT NOT NULL DEFAULT '',
+				state_json TEXT NOT NULL DEFAULT '{}',
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS architectural_decisions (
+				id SERIAL PRIMARY KEY,
+				project_id INTEGER NOT NULL,
+				conversation_id TEXT NOT NULL,
+				decision_text TEXT NOT NULL,
+				tags TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+			)`,
+			`CREATE TABLE IF NOT EXISTS project_checkpoints (
+				id SERIAL PRIMARY KEY,
+				project_id INTEGER NOT NULL,
+				checkpoint_name TEXT NOT NULL,
+				snapshot_data TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+				UNIQUE(project_id, checkpoint_name)
+			)`,
+		}
+	} else {
+		stmts = []string{
+			`CREATE TABLE IF NOT EXISTS conversation_contexts (
+				conversation_id TEXT PRIMARY KEY,
+				last_active_file TEXT NOT NULL DEFAULT '',
+				state_json TEXT NOT NULL DEFAULT '{}',
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS architectural_decisions (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				project_id INTEGER NOT NULL,
+				conversation_id TEXT NOT NULL,
+				decision_text TEXT NOT NULL,
+				tags TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+			)`,
+			`CREATE TABLE IF NOT EXISTS project_checkpoints (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				project_id INTEGER NOT NULL,
+				checkpoint_name TEXT NOT NULL,
+				snapshot_data TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+				UNIQUE(project_id, checkpoint_name)
+			)`,
+		}
+	}
 	for _, stmt := range stmts {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("exec: %s: %w", stmt, err)

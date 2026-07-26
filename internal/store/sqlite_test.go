@@ -116,3 +116,119 @@ func TestSourceFileRoundTrip(t *testing.T) {
 		t.Errorf("Path: want %q, got %q", sf.Path, files[0].Path)
 	}
 }
+
+func TestTranslatePlaceholders(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{
+			input:    "SELECT * FROM users WHERE id = ? AND name = ?",
+			expected: "SELECT * FROM users WHERE id = $1 AND name = $2",
+		},
+		{
+			input:    "INSERT INTO table(a, b) VALUES(?, ?)",
+			expected: "INSERT INTO table(a, b) VALUES($1, $2)",
+		},
+		{
+			input:    "SELECT * FROM table WHERE data = 'contains ? character' AND val = ?",
+			expected: "SELECT * FROM table WHERE data = 'contains ? character' AND val = $1",
+		},
+	}
+
+	for _, tc := range tests {
+		got := translatePlaceholders(tc.input)
+		if got != tc.expected {
+			t.Errorf("translatePlaceholders(%q): want %q, got %q", tc.input, tc.expected, got)
+		}
+	}
+}
+
+func TestConversationContext(t *testing.T) {
+	s, err := NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	convID := "test-session-123"
+
+	err = s.SaveConversationContext(ctx, convID, "src/main.go", `{"state": "active"}`)
+	if err != nil {
+		t.Fatalf("SaveConversationContext: %v", err)
+	}
+
+	file, state, err := s.GetConversationContext(ctx, convID)
+	if err != nil {
+		t.Fatalf("GetConversationContext: %v", err)
+	}
+	if file != "src/main.go" {
+		t.Errorf("expected src/main.go, got %s", file)
+	}
+	if state != `{"state": "active"}` {
+		t.Errorf("expected state json, got %s", state)
+	}
+}
+
+func TestCheckpoints(t *testing.T) {
+	s, err := NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	projID, err := s.InsertProject(ctx, &dna.Project{
+		Name:       "p",
+		RootPath:   "/p",
+		DetectedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("InsertProject: %v", err)
+	}
+
+	sf := &dna.SourceFile{
+		Path:   "src/app.go",
+		Layers: []string{"app"},
+	}
+	_, err = s.InsertSourceFile(ctx, projID, sf)
+	if err != nil {
+		t.Fatalf("InsertSourceFile: %v", err)
+	}
+
+	err = s.CreateCheckpoint(ctx, projID, "v1.0")
+	if err != nil {
+		t.Fatalf("CreateCheckpoint: %v", err)
+	}
+
+	list, err := s.ListCheckpoints(ctx, projID)
+	if err != nil {
+		t.Fatalf("ListCheckpoints: %v", err)
+	}
+	if len(list) != 1 || list[0] != "v1.0" {
+		t.Errorf("unexpected checkpoints list: %v", list)
+	}
+
+	// Delete file locally
+	_, err = s.db.ExecContext(ctx, "DELETE FROM source_files WHERE project_id = ?", projID)
+	if err != nil {
+		t.Fatalf("delete files: %v", err)
+	}
+
+	files, err := s.GetSourceFilesByProject(ctx, projID)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("expected empty files list, got %v", files)
+	}
+
+	// Restore checkpoint
+	err = s.RestoreCheckpoint(ctx, projID, "v1.0")
+	if err != nil {
+		t.Fatalf("RestoreCheckpoint: %v", err)
+	}
+
+	files, err = s.GetSourceFilesByProject(ctx, projID)
+	if err != nil || len(files) != 1 || files[0].Path != "src/app.go" {
+		t.Errorf("restore failed or returned incorrect data: %v", files)
+	}
+}

@@ -11,16 +11,46 @@ import (
 	"time"
 )
 
-// ValidateCompilation runs a fast compiler dry-run in a temporary symlink-based sandbox.
-// It returns compiler errors as slice of strings, or a nil slice if compilation succeeds.
-func ValidateCompilation(projectRoot, filePath, content string) ([]string, error) {
-	// 1. Resolve relative path of the file
-	relPath, err := filepath.Rel(projectRoot, filePath)
+// resolveContainedRelativePath normalizes filePath and rejects paths outside projectRoot.
+// Relative paths are interpreted from projectRoot; absolute paths must already be
+// contained by projectRoot after normalization.
+func resolveContainedRelativePath(projectRoot, filePath string) (string, error) {
+	rootAbs, err := filepath.Abs(projectRoot)
 	if err != nil {
-		relPath = filePath
+		return "", fmt.Errorf("failed to resolve project root: %w", err)
 	}
-	// Clean path to prevent directory traversal outside sandbox
-	relPath = filepath.Clean(relPath)
+	rootAbs = filepath.Clean(rootAbs)
+
+	candidate := filePath
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(rootAbs, candidate)
+	}
+	candidateAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve file path %q: %w", filePath, err)
+	}
+
+	relPath, err := filepath.Rel(rootAbs, filepath.Clean(candidateAbs))
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve file path %q relative to project root: %w", filePath, err)
+	}
+	if relPath == "." || relPath == "" {
+		return "", fmt.Errorf("file path %q must identify a file inside project root", filePath)
+	}
+	if filepath.IsAbs(relPath) || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("file path %q is outside project root", filePath)
+	}
+
+	return relPath, nil
+}
+
+// ValidateCompilation runs a fast compiler dry-run in a temporary sandbox.
+func ValidateCompilation(projectRoot, filePath, content string) ([]string, error) {
+	// 1. Resolve and validate the target path before creating the sandbox.
+	relPath, err := resolveContainedRelativePath(projectRoot, filePath)
+	if err != nil {
+		return nil, err
+	}
 
 	// 2. Create the temporary sandbox directory
 	sandboxDir, err := os.MkdirTemp("", "phanes-sandbox-*")
@@ -34,13 +64,24 @@ func ValidateCompilation(projectRoot, filePath, content string) ([]string, error
 		return []string{errMsg}, nil
 	}
 
-	// 4. Perform Symlink Mirroring
-	err = mirrorDirectory(projectRoot, sandboxDir, relPath)
+	// 4. Determine sandbox mode (Docker if available and image is cached, fallback to local host)
+	ext := strings.ToLower(filepath.Ext(relPath))
+	image := getDockerImage(ext)
+	useDocker := isDockerAvailable() && isDockerImageAvailable(image)
+	symlinkPrefix := projectRoot
+	if useDocker {
+		symlinkPrefix = "/src"
+	} else {
+		fmt.Fprintln(os.Stderr, "⚠️ Phanes DNA: Docker not available or image not cached; falling back to local compilation.")
+	}
+
+	// 5. Perform Symlink Mirroring
+	err = mirrorDirectory(projectRoot, sandboxDir, relPath, symlinkPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to mirror directory structure: %w", err)
 	}
 
-	// 5. Write the proposed content physically into the sandbox
+	// 6. Write the proposed content physically into the sandbox
 	sandboxTargetFile := filepath.Join(sandboxDir, relPath)
 	if err := os.MkdirAll(filepath.Dir(sandboxTargetFile), 0755); err != nil {
 		return nil, fmt.Errorf("failed to create target directories in sandbox: %w", err)
@@ -49,8 +90,7 @@ func ValidateCompilation(projectRoot, filePath, content string) ([]string, error
 		return nil, fmt.Errorf("failed to write proposed file in sandbox: %w", err)
 	}
 
-	// 6. Select compiler command and execute it
-	ext := strings.ToLower(filepath.Ext(relPath))
+	// 7. Select compiler command
 	var cmdName string
 	var cmdArgs []string
 
@@ -59,12 +99,15 @@ func ValidateCompilation(projectRoot, filePath, content string) ([]string, error
 		cmdName = "go"
 		cmdArgs = []string{"build", "-o", "/dev/null", "./..."}
 	case ".ts", ".tsx", ".js", ".jsx":
-		// Detect local vs global tsc
-		if _, errTsc := exec.LookPath("tsc"); errTsc == nil {
+		if useDocker {
 			cmdName = "tsc"
 		} else {
-			cmdName = "npx"
-			cmdArgs = []string{"tsc"}
+			if _, errTsc := exec.LookPath("tsc"); errTsc == nil {
+				cmdName = "tsc"
+			} else {
+				cmdName = "npx"
+				cmdArgs = []string{"tsc"}
+			}
 		}
 		cmdArgs = append(cmdArgs, "--noEmit")
 	case ".java":
@@ -78,28 +121,41 @@ func ValidateCompilation(projectRoot, filePath, content string) ([]string, error
 			cmdName = "gradle"
 			cmdArgs = []string{"compileJava"}
 		} else {
-			// Single file compilation
 			cmdName = "javac"
 			cmdArgs = []string{"-d", os.TempDir(), relPath}
 		}
 	default:
-		// Unknown stack, skip compilation check and pass
 		return nil, nil
 	}
 
-	// Make sure compile command exists in PATH (or local file)
-	if cmdName != "./gradlew" {
+	// 8. Make sure command exists locally if running without Docker
+	if !useDocker && cmdName != "./gradlew" {
 		if _, errLook := exec.LookPath(cmdName); errLook != nil {
 			return []string{fmt.Sprintf("⚠️ Validation tool '%s' is not installed in the system. Install it to enable compilation verification.", cmdName)}, nil
 		}
 	}
 
-	// 7. Run compile process with timeout
+	// 9. Run compile process with timeout
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, cmdName, cmdArgs...)
-	cmd.Dir = sandboxDir
+	var cmd *exec.Cmd
+	if useDocker {
+		image := getDockerImage(ext)
+		dockerArgs := []string{
+			"run", "--rm",
+			"-v", fmt.Sprintf("%s:/src:ro", projectRoot),
+			"-v", fmt.Sprintf("%s:/workspace", sandboxDir),
+			"-w", "/workspace",
+			image,
+			cmdName,
+		}
+		dockerArgs = append(dockerArgs, cmdArgs...)
+		cmd = exec.CommandContext(ctx, "docker", dockerArgs...)
+	} else {
+		cmd = exec.CommandContext(ctx, cmdName, cmdArgs...)
+		cmd.Dir = sandboxDir
+	}
 
 	var output bytes.Buffer
 	cmd.Stdout = &output
@@ -112,14 +168,27 @@ func ValidateCompilation(projectRoot, filePath, content string) ([]string, error
 
 	if errRun != nil {
 		rawOutput := output.String()
-		// Auto-recovery loop for missing dependencies
 		if isMissingDependencyError(rawOutput) {
-			if resolveErr := tryResolveDependencies(sandboxDir, projectRoot, ext); resolveErr == nil {
-				// Retry compilation command
+			if resolveErr := tryResolveDependencies(sandboxDir, projectRoot, ext, useDocker); resolveErr == nil {
 				retryCtx, retryCancel := context.WithTimeout(context.Background(), 8*time.Second)
 				defer retryCancel()
-				retryCmd := exec.CommandContext(retryCtx, cmdName, cmdArgs...)
-				retryCmd.Dir = sandboxDir
+				var retryCmd *exec.Cmd
+				if useDocker {
+					image := getDockerImage(ext)
+					dockerArgs := []string{
+						"run", "--rm",
+						"-v", fmt.Sprintf("%s:/src:ro", projectRoot),
+						"-v", fmt.Sprintf("%s:/workspace", sandboxDir),
+						"-w", "/workspace",
+						image,
+						cmdName,
+					}
+					dockerArgs = append(dockerArgs, cmdArgs...)
+					retryCmd = exec.CommandContext(retryCtx, "docker", dockerArgs...)
+				} else {
+					retryCmd = exec.CommandContext(retryCtx, cmdName, cmdArgs...)
+					retryCmd.Dir = sandboxDir
+				}
 				var retryOutput bytes.Buffer
 				retryCmd.Stdout = &retryOutput
 				retryCmd.Stderr = &retryOutput
@@ -127,21 +196,54 @@ func ValidateCompilation(projectRoot, filePath, content string) ([]string, error
 				if retryErr := retryCmd.Run(); retryErr == nil {
 					return nil, nil // Auto-healed!
 				} else {
-					rawOutput = retryOutput.String() // Use the updated compilation errors
+					rawOutput = retryOutput.String()
 				}
 			}
 		}
 
-		// Output contains compiler errors
 		compilerErrors := parseCompilerOutput(rawOutput, relPath)
 		if len(compilerErrors) == 0 {
-			// Fallback: return full output if parsing was too specific
 			return []string{strings.TrimSpace(rawOutput)}, nil
 		}
 		return compilerErrors, nil
 	}
 
 	return nil, nil
+}
+
+func isDockerAvailable() bool {
+	if strings.ToLower(os.Getenv("PHANES_SANDBOX_MODE")) == "local" {
+		return false
+	}
+	cmd := exec.Command("docker", "info")
+	return cmd.Run() == nil
+}
+
+func isDockerImageAvailable(image string) bool {
+	cmd := exec.Command("docker", "image", "inspect", image)
+	return cmd.Run() == nil
+}
+
+func getDockerImage(ext string) string {
+	switch ext {
+	case ".go":
+		if img := os.Getenv("PHANES_SANDBOX_IMAGE_GO"); img != "" {
+			return img
+		}
+		return "golang:1.23-alpine"
+	case ".ts", ".tsx", ".js", ".jsx":
+		if img := os.Getenv("PHANES_SANDBOX_IMAGE_NODE"); img != "" {
+			return img
+		}
+		return "node:20-alpine"
+	case ".java":
+		if img := os.Getenv("PHANES_SANDBOX_IMAGE_JAVA"); img != "" {
+			return img
+		}
+		return "maven:3.9-eclipse-temurin-21-alpine"
+	default:
+		return "alpine:latest"
+	}
 }
 
 func isMissingDependencyError(output string) bool {
@@ -164,43 +266,61 @@ func isMissingDependencyError(output string) bool {
 	return false
 }
 
-func tryResolveDependencies(sandboxDir, projectRoot, ext string) error {
-	var cmd *exec.Cmd
+func tryResolveDependencies(sandboxDir, projectRoot, ext string, useDocker bool) error {
+	var cmdName string
+	var cmdArgs []string
 
 	switch ext {
 	case ".ts", ".tsx", ".js", ".jsx":
 		if fileExists(filepath.Join(projectRoot, "pnpm-lock.yaml")) {
-			cmd = exec.Command("pnpm", "install", "--frozen-lockfile", "--prod=false")
+			cmdName = "pnpm"
+			cmdArgs = []string{"install", "--frozen-lockfile", "--prod=false"}
 		} else if fileExists(filepath.Join(projectRoot, "yarn.lock")) {
-			cmd = exec.Command("yarn", "install", "--immutable")
+			cmdName = "yarn"
+			cmdArgs = []string{"install", "--immutable"}
 		} else if fileExists(filepath.Join(projectRoot, "package.json")) {
-			cmd = exec.Command("npm", "ci")
+			cmdName = "npm"
+			cmdArgs = []string{"ci"}
 		}
 	case ".go":
-		cmd = exec.Command("go", "mod", "download")
+		cmdName = "go"
+		cmdArgs = []string{"mod", "download"}
 	case ".java":
 		if fileExists(filepath.Join(projectRoot, "pom.xml")) {
-			cmd = exec.Command("mvn", "dependency:resolve")
+			cmdName = "mvn"
+			cmdArgs = []string{"dependency:resolve"}
 		}
 	}
 
-	if cmd == nil {
+	if cmdName == "" {
 		return fmt.Errorf("no dependency resolver configured for this stack")
 	}
 
-	// Verify command exists
-	if _, errLook := exec.LookPath(cmd.Path); errLook != nil {
-		return fmt.Errorf("dependency resolver '%s' not installed", cmd.Path)
+	if useDocker {
+		image := getDockerImage(ext)
+		dockerArgs := []string{
+			"run", "--rm",
+			"-v", fmt.Sprintf("%s:/src:ro", projectRoot),
+			"-v", fmt.Sprintf("%s:/workspace", sandboxDir),
+			"-w", "/workspace",
+			image,
+			cmdName,
+		}
+		dockerArgs = append(dockerArgs, cmdArgs...)
+		cmd := exec.Command("docker", dockerArgs...)
+		return cmd.Run()
 	}
 
+	if _, errLook := exec.LookPath(cmdName); errLook != nil {
+		return fmt.Errorf("dependency resolver '%s' not installed", cmdName)
+	}
+
+	cmd := exec.Command(cmdName, cmdArgs...)
 	cmd.Dir = sandboxDir
 	return cmd.Run()
 }
 
-// checkMissingDependencies looks for typical package files and missing directories,
-// providing recommendations on how to install dependencies.
 func checkMissingDependencies(projectRoot string) (string, bool) {
-	// Node.js project checks
 	if fileExists(filepath.Join(projectRoot, "package.json")) {
 		if !dirExists(filepath.Join(projectRoot, "node_modules")) {
 			if fileExists(filepath.Join(projectRoot, "pnpm-lock.yaml")) {
@@ -212,21 +332,14 @@ func checkMissingDependencies(projectRoot string) (string, bool) {
 			return "⚠️ No se detectó la carpeta 'node_modules'. Por favor, ejecutá 'npm install' en tu workspace local antes de validar el código.", true
 		}
 	}
-
-	// Java checks
-	if fileExists(filepath.Join(projectRoot, "pom.xml")) {
-		// Maven local cache check is harder, but pom.xml exists. If target folder is missing, we don't block but keep in mind.
-	}
-
 	return "", false
 }
 
-// mirrorDirectory recursively recreate directories up to target file and symlinks other folders/files
-func mirrorDirectory(projectRoot, sandboxDir, relTargetFile string) error {
-	return mirrorDirRecursive(projectRoot, sandboxDir, relTargetFile, "")
+func mirrorDirectory(projectRoot, sandboxDir, relTargetFile, symlinkPrefix string) error {
+	return mirrorDirRecursive(projectRoot, sandboxDir, relTargetFile, "", symlinkPrefix)
 }
 
-func mirrorDirRecursive(projectRoot, sandboxDir, relTargetFile, currentSubDir string) error {
+func mirrorDirRecursive(projectRoot, sandboxDir, relTargetFile, currentSubDir, symlinkPrefix string) error {
 	srcDirPath := filepath.Join(projectRoot, currentSubDir)
 	entries, err := os.ReadDir(srcDirPath)
 	if err != nil {
@@ -237,31 +350,26 @@ func mirrorDirRecursive(projectRoot, sandboxDir, relTargetFile, currentSubDir st
 		name := entry.Name()
 		entryRelPath := filepath.Join(currentSubDir, name)
 
-		// Check if target file is exactly this entry or is an ancestor folder
 		isTarget := entryRelPath == relTargetFile
 		isAncestor := strings.HasPrefix(relTargetFile, entryRelPath+string(filepath.Separator))
 
 		destPath := filepath.Join(sandboxDir, entryRelPath)
-		srcPath := filepath.Join(projectRoot, entryRelPath)
 
 		if isTarget {
-			// Don't symlink the target! The caller writes it physically.
 			continue
 		}
 
 		if isAncestor && entry.IsDir() {
-			// Recreate folder structure
 			if err := os.MkdirAll(destPath, 0755); err != nil {
 				return err
 			}
-			// Recursively handle items inside
-			if err := mirrorDirRecursive(projectRoot, sandboxDir, relTargetFile, entryRelPath); err != nil {
+			if err := mirrorDirRecursive(projectRoot, sandboxDir, relTargetFile, entryRelPath, symlinkPrefix); err != nil {
 				return err
 			}
 		} else {
-			// Symlink the rest of files and folders directly
-			_ = os.Remove(destPath) // Safety cleanup if exists
-			if err := os.Symlink(srcPath, destPath); err != nil {
+			_ = os.Remove(destPath)
+			target := filepath.Join(symlinkPrefix, entryRelPath)
+			if err := os.Symlink(target, destPath); err != nil {
 				return err
 			}
 		}

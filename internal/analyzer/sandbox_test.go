@@ -99,6 +99,64 @@ func main() {
 	}
 }
 
+func TestValidateCompilation_RejectsFilePathOutsideProject(t *testing.T) {
+	projectRoot := t.TempDir()
+
+	outsideFile, err := os.CreateTemp(filepath.Dir(projectRoot), "phanes-sandbox-escape-*.go")
+	if err != nil {
+		t.Fatalf("failed to create outside sentinel: %v", err)
+	}
+	outsidePath := outsideFile.Name()
+	outsideContent := []byte("sentinel content")
+	if _, err := outsideFile.Write(outsideContent); err != nil {
+		outsideFile.Close()
+		os.Remove(outsidePath)
+		t.Fatalf("failed to write outside sentinel: %v", err)
+	}
+	if err := outsideFile.Close(); err != nil {
+		os.Remove(outsidePath)
+		t.Fatalf("failed to close outside sentinel: %v", err)
+	}
+	defer os.Remove(outsidePath)
+
+	testCases := []struct {
+		name     string
+		filePath string
+	}{
+		{
+			name:     "relative traversal",
+			filePath: filepath.Join("..", filepath.Base(outsidePath)),
+		},
+		{
+			name:     "absolute path outside project",
+			filePath: outsidePath,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			errors, err := ValidateCompilation(projectRoot, tc.filePath, "package main\n")
+			if err == nil {
+				t.Fatalf("expected path containment error for %q", tc.filePath)
+			}
+			if !strings.Contains(err.Error(), "outside project root") {
+				t.Fatalf("expected containment error, got: %v", err)
+			}
+			if errors != nil {
+				t.Fatalf("expected no compiler errors when path is rejected, got: %v", errors)
+			}
+
+			got, readErr := os.ReadFile(outsidePath)
+			if readErr != nil {
+				t.Fatalf("failed to read outside sentinel: %v", readErr)
+			}
+			if string(got) != string(outsideContent) {
+				t.Fatalf("outside file was modified: got %q, want %q", got, outsideContent)
+			}
+		})
+	}
+}
+
 func TestIsMissingDependencyError(t *testing.T) {
 	testCases := []struct {
 		output   string
