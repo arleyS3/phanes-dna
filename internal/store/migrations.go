@@ -17,6 +17,7 @@ var migrations = []migration{
 	{version: 3, apply: migration003},
 	{version: 4, apply: migration004},
 	{version: 5, apply: migration005},
+	{version: 6, apply: migration006},
 }
 
 func (s *Store) migrate() error {
