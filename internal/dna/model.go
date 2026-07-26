@@ -134,6 +134,16 @@ type Chunk struct {
 	Embedding []float32
 }
 
+// GraphCompactEdge is a structured dependency edge with metadata.
+// It is the structured counterpart of the flat per-line string output and
+// the input for the grouped serialization format used by graph MCP tools.
+type GraphCompactEdge struct {
+	Symbol   string // source or target node name
+	FilePath string // relative file path
+	DepType  string // injects|extends|implements|exposes|persists|uses
+	Level    int    // impact radius depth (0 for direct edges)
+}
+
 // Violation represents a single rule breach found during review.
 type Violation struct {
 	Rule     string

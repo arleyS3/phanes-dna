@@ -53,6 +53,38 @@ func (h *DNAHandlers) contextBudget() int {
 	return contextBudget()
 }
 
+// formatCompactResult produces a compact output with [PHANES CONTEXT] budget header.
+// When forImpact is true, edges are formatted as impact radius output (with L prefix).
+func (h *DNAHandlers) formatCompactResult(symbol string, edges []dna.GraphCompactEdge, forImpact bool) *mcp.CallToolResult {
+	body := dna.FormatCompactGraph(edges)
+	if body == "" {
+		return mcp.NewToolResultText(fmt.Sprintf("No results found for symbol '%s'.", symbol))
+	}
+
+	budget := h.contextBudget()
+
+	// Reserve a safe overestimate for the header from the budget.
+	// Max header: "[PHANES CONTEXT] budget=99999 tokens=99999 detail=compact truncated=true\n"
+	// ~72 chars / ~18 tokens. Use 25 to be safe.
+	const maxHeaderCost = 25
+	payloadBudget := budget - maxHeaderCost
+	if payloadBudget < 1 {
+		payloadBudget = 1
+	}
+
+	bodyTokens := dna.EstimateTokens(body)
+	truncated := false
+
+	if bodyTokens > payloadBudget {
+		body = dna.TruncateByTokens(body, payloadBudget)
+		bodyTokens = dna.EstimateTokens(body)
+		truncated = true
+	}
+
+	header := fmt.Sprintf(contextHeaderTemplate, budget, bodyTokens, "compact", truncated)
+	return mcp.NewToolResultText(header + body)
+}
+
 // contextHeaderTemplate discloses the budget accounting to the agent so it knows
 // whether detail was withheld. Its own token cost is reserved from the budget.
 const contextHeaderTemplate = "[PHANES CONTEXT] budget=%d tokens=%d detail=%s truncated=%v\n"
@@ -260,65 +292,90 @@ func (h *DNAHandlers) HandleSetupProjectRules(ctx context.Context, request mcp.C
 
 func (h *DNAHandlers) HandleGetCallers(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.Params.Arguments
-	var symbol string
+	var symbol, format string
 	if args != nil {
 		symbol, _ = args["symbol"].(string)
+		format, _ = args["format"].(string)
 	}
 	if symbol == "" {
 		return mcp.NewToolResultError("missing required string parameter: symbol"), nil
 	}
 
-	callers, err := h.Store.GetCallers(ctx, symbol)
+	if format == "flat" {
+		callers, err := h.Store.GetCallers(ctx, symbol)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to get callers: %v", err)), nil
+		}
+		if len(callers) == 0 {
+			return mcp.NewToolResultText(fmt.Sprintf("No callers or usages found for symbol '%s'.", symbol)), nil
+		}
+		var result string
+		for _, c := range callers {
+			result += fmt.Sprintf("- %s\n", c)
+		}
+		return mcp.NewToolResultText(result), nil
+	}
+
+	// Compact format (default)
+	edges, err := h.Store.GetCallersCompact(ctx, symbol)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to get callers: %v", err)), nil
 	}
-
-	if len(callers) == 0 {
+	if len(edges) == 0 {
 		return mcp.NewToolResultText(fmt.Sprintf("No callers or usages found for symbol '%s'.", symbol)), nil
 	}
 
-	var result string
-	for _, c := range callers {
-		result += fmt.Sprintf("- %s\n", c)
-	}
-	return mcp.NewToolResultText(result), nil
+	return h.formatCompactResult(symbol, edges, false), nil
 }
 
 func (h *DNAHandlers) HandleGetCallees(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.Params.Arguments
-	var symbol string
+	var symbol, format string
 	if args != nil {
 		symbol, _ = args["symbol"].(string)
+		format, _ = args["format"].(string)
 	}
 	if symbol == "" {
 		return mcp.NewToolResultError("missing required string parameter: symbol"), nil
 	}
 
-	callees, err := h.Store.GetCallees(ctx, symbol)
+	if format == "flat" {
+		callees, err := h.Store.GetCallees(ctx, symbol)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to get callees: %v", err)), nil
+		}
+		if len(callees) == 0 {
+			return mcp.NewToolResultText(fmt.Sprintf("No callees or dependencies found for symbol '%s'.", symbol)), nil
+		}
+		var result string
+		for _, c := range callees {
+			result += fmt.Sprintf("- %s\n", c)
+		}
+		return mcp.NewToolResultText(result), nil
+	}
+
+	// Compact format (default)
+	edges, err := h.Store.GetCalleesCompact(ctx, symbol)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to get callees: %v", err)), nil
 	}
-
-	if len(callees) == 0 {
+	if len(edges) == 0 {
 		return mcp.NewToolResultText(fmt.Sprintf("No callees or dependencies found for symbol '%s'.", symbol)), nil
 	}
 
-	var result string
-	for _, c := range callees {
-		result += fmt.Sprintf("- %s\n", c)
-	}
-	return mcp.NewToolResultText(result), nil
+	return h.formatCompactResult(symbol, edges, false), nil
 }
 
 func (h *DNAHandlers) HandleGetImpactRadius(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.Params.Arguments
-	var symbol string
+	var symbol, format string
 	var levels int
 	if args != nil {
 		symbol, _ = args["symbol"].(string)
 		if val, ok := args["levels"].(float64); ok {
 			levels = int(val)
 		}
+		format, _ = args["format"].(string)
 	}
 	if symbol == "" {
 		return mcp.NewToolResultError("missing required string parameter: symbol"), nil
@@ -327,20 +384,31 @@ func (h *DNAHandlers) HandleGetImpactRadius(ctx context.Context, request mcp.Cal
 		levels = 3
 	}
 
-	impact, err := h.Store.GetImpactRadius(ctx, symbol, levels)
+	if format == "flat" {
+		impact, err := h.Store.GetImpactRadius(ctx, symbol, levels)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to get impact radius: %v", err)), nil
+		}
+		if len(impact) == 0 {
+			return mcp.NewToolResultText(fmt.Sprintf("No transitive callers found for symbol '%s'.", symbol)), nil
+		}
+		var result string
+		for _, path := range impact {
+			result += fmt.Sprintf("%s\n", path)
+		}
+		return mcp.NewToolResultText(result), nil
+	}
+
+	// Compact format (default)
+	edges, err := h.Store.GetImpactRadiusCompact(ctx, symbol, levels)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to get impact radius: %v", err)), nil
 	}
-
-	if len(impact) == 0 {
+	if len(edges) == 0 {
 		return mcp.NewToolResultText(fmt.Sprintf("No transitive callers found for symbol '%s'.", symbol)), nil
 	}
 
-	var result string
-	for _, path := range impact {
-		result += fmt.Sprintf("%s\n", path)
-	}
-	return mcp.NewToolResultText(result), nil
+	return h.formatCompactResult(symbol, edges, true), nil
 }
 
 func (h *DNAHandlers) HandleValidateCode(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {

@@ -81,11 +81,21 @@ func ServeStdioWithOptions(st *store.Store, projectID int64, options ServerOptio
 	s.AddTool(toolReview, instrument("review_architecture", handlers.HandleReviewArchitecture))
 	toolSetupRules := mcp.NewTool("setup_project_rules", mcp.WithDescription("Write or update PHANES_RULES.md in the project root containing architectural dependencies and sync rules dynamically in SQLite"), mcp.WithString("rules_markdown", mcp.Required(), mcp.Description("Markdown content conforming to the PHANES_RULES.md structure")))
 	s.AddTool(toolSetupRules, instrument("setup_project_rules", handlers.HandleSetupProjectRules))
-	toolCallers := mcp.NewTool("get_callers", mcp.WithDescription("Find what functions or methods call or use a specific symbol"), mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to find callers for")))
+	toolCallers := mcp.NewTool("get_callers",
+		mcp.WithDescription("Find what functions or methods call or use a specific symbol"),
+		mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to find callers for")),
+		mcp.WithString("format", mcp.Description("Output format: 'compact' (default) or 'flat'")))
 	s.AddTool(toolCallers, instrument("get_callers", handlers.HandleGetCallers))
-	toolCallees := mcp.NewTool("get_callees", mcp.WithDescription("Find what functions or structs a specific symbol calls or uses"), mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to find callees for")))
+	toolCallees := mcp.NewTool("get_callees",
+		mcp.WithDescription("Find what functions or structs a specific symbol calls or uses"),
+		mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to find callees for")),
+		mcp.WithString("format", mcp.Description("Output format: 'compact' (default) or 'flat'")))
 	s.AddTool(toolCallees, instrument("get_callees", handlers.HandleGetCallees))
-	toolImpact := mcp.NewTool("get_impact_radius", mcp.WithDescription("Trace transitive caller dependencies (blast radius) up to N levels"), mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to trace")), mcp.WithNumber("levels", mcp.Description("Transitive recursion levels (default 3)")))
+	toolImpact := mcp.NewTool("get_impact_radius",
+		mcp.WithDescription("Trace transitive caller dependencies (blast radius) up to N levels"),
+		mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to trace")),
+		mcp.WithNumber("levels", mcp.Description("Transitive recursion levels (default 3)")),
+		mcp.WithString("format", mcp.Description("Output format: 'compact' (default) or 'flat'")))
 	s.AddTool(toolImpact, instrument("get_impact_radius", handlers.HandleGetImpactRadius))
 	toolValidate := mcp.NewTool("validate_code", mcp.WithDescription("Proactively validate proposed imports against project dependency constraints and pre-flight compiles the file in a sandbox to prevent ghost package/library hallucinations"), mcp.WithString("file_path", mcp.Required(), mcp.Description("The destination path of the file")), mcp.WithString("content", mcp.Required(), mcp.Description("The proposed source code content")), mcp.WithString("conversation_id", mcp.Description("Optional conversation thread ID")))
 	s.AddTool(toolValidate, instrument("validate_code", handlers.HandleValidateCode))
