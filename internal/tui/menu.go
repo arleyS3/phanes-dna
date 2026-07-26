@@ -105,14 +105,34 @@ func printDnaBanner(title string) {
 			lineRunes[i] = " "
 		}
 
+		// Alternate biological base pairs: A-T (Green / Red) and C-G (Yellow / Blue)
+		var leftColor, rightColor string
+		if (y/2)%2 == 0 {
+			leftColor = "\033[38;2;46;204;113m"  // Green (A)
+			rightColor = "\033[38;2;231;76;60m"  // Red (T)
+		} else {
+			leftColor = "\033[38;2;241;196;15m" // Yellow (C)
+			rightColor = "\033[38;2;52;152;219m" // Blue (G)
+		}
+
+		// Swap colors if strands crossed to keep base pairs bound to correct strand
+		if x1 > x2 {
+			leftColor, rightColor = rightColor, leftColor
+		}
+
 		// Draw Bridge
 		minX, maxX := x1, x2
 		if x1 > x2 {
 			minX, maxX = x2, x1
 		}
+		mid := (minX + maxX) / 2
 		for i := minX + 1; i < maxX; i++ {
 			if i >= 0 && i < width {
-				lineRunes[i] = gray + "─" + reset
+				if i <= mid {
+					lineRunes[i] = leftColor + "─" + reset
+				} else {
+					lineRunes[i] = rightColor + "─" + reset
+				}
 			}
 		}
 
