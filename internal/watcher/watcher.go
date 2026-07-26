@@ -358,7 +358,12 @@ func IncrementalIndex(ctx context.Context, st *store.Store, projectID int64, fil
 		return fmt.Errorf("rebuild semantic graph: %w", err)
 	}
 
-	// 6. Pre-warm predicted bundle
+	// 6. Rebuild structural embeddings
+	if err := st.BuildStructuralEmbeddings(ctx, projectID); err != nil {
+		return fmt.Errorf("build structural embeddings: %w", err)
+	}
+
+	// 7. Pre-warm predicted bundle
 	budget := 800 // default budget
 	if raw := strings.TrimSpace(os.Getenv("PHANES_CONTEXT_BUDGET")); raw != "" {
 		if n, parseErr := strconv.Atoi(raw); parseErr == nil && n > 0 {

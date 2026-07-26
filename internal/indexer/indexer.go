@@ -138,6 +138,9 @@ func Index(ctx context.Context, st *store.Store, projectID int64, root string, o
 	if err := st.BuildSemanticGraph(ctx, projectID); err != nil {
 		return result, fmt.Errorf("build semantic graph: %w", err)
 	}
+	if err := st.BuildStructuralEmbeddings(ctx, projectID); err != nil {
+		return result, fmt.Errorf("build structural embeddings: %w", err)
+	}
 	return result, nil
 }
 

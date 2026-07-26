@@ -81,3 +81,71 @@ func cosineSimilarity(a, b []float32) float64 {
 	}
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
+
+// NodeSearchResult is a similarity search result for structural embeddings.
+type NodeSearchResult struct {
+	NodeID     int64   // AST node ID
+	Name       string  // node name
+	FilePath   string  // containing file path
+	Similarity float64 // cosine similarity to the query embedding
+}
+
+// SearchSimilarNodes performs brute-force cosine similarity search over all
+// node_embeddings rows and returns the top-K results ordered by descending
+// similarity. It joins with ast_nodes and source_files to include name and path.
+func (s *Store) SearchSimilarNodes(ctx context.Context, embedding []float32, topK int) ([]NodeSearchResult, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT ne.node_id, n.name, sf.rel_path, ne.embedding
+		FROM node_embeddings ne
+		JOIN ast_nodes n ON ne.node_id = n.id
+		JOIN source_files sf ON n.file_id = sf.id
+		WHERE ne.embedding IS NOT NULL
+		ORDER BY ne.node_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type scored struct {
+		result NodeSearchResult
+		sim    float64
+	}
+	var candidates []scored
+
+	for rows.Next() {
+		var (
+			id       int64
+			name     string
+			filePath string
+			blob     []byte
+		)
+		if err := rows.Scan(&id, &name, &filePath, &blob); err != nil {
+			return nil, err
+		}
+		if blob == nil {
+			continue
+		}
+		emb := bytesToFloats(blob)
+		sim := cosineSimilarity(embedding, emb)
+		candidates = append(candidates, scored{
+			result: NodeSearchResult{NodeID: id, Name: name, FilePath: filePath, Similarity: sim},
+			sim:    sim,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].sim > candidates[j].sim
+	})
+	if topK > 0 && len(candidates) > topK {
+		candidates = candidates[:topK]
+	}
+
+	out := make([]NodeSearchResult, len(candidates))
+	for i, sc := range candidates {
+		out[i] = sc.result
+	}
+	return out, nil
+}

@@ -340,6 +340,10 @@ func runAnalyze(st *store.Store) {
 	if err := st.BuildSemanticGraph(ctx, projID); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: Failed to build semantic graph: %v\n", err)
 	}
+	fmt.Println("🧬 Building structural embeddings (64-dim fingerprints)...")
+	if err := st.BuildStructuralEmbeddings(ctx, projID); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: Failed to build structural embeddings: %v\n", err)
+	}
 
 	fmt.Printf("✅ Analysis complete. Indexed %d multi-stack source files into project ID %d.\n", filesCount, projID)
 }

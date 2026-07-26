@@ -16,6 +16,7 @@ var migrations = []migration{
 	{version: 2, apply: migration002},
 	{version: 3, apply: migration003},
 	{version: 4, apply: migration004},
+	{version: 5, apply: migration005},
 }
 
 func (s *Store) migrate() error {
@@ -241,6 +242,21 @@ func migration004(tx queryLoggerTx, isPostgres bool) error {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("exec: %s: %w", stmt, err)
 		}
+	}
+	return nil
+}
+
+func migration005(tx queryLoggerTx, isPostgres bool) error {
+	stmt := `CREATE TABLE IF NOT EXISTS node_embeddings (
+		node_id   INTEGER PRIMARY KEY,
+		embedding BLOB NOT NULL,
+		FOREIGN KEY (node_id) REFERENCES ast_nodes(id) ON DELETE CASCADE
+	)`
+	if isPostgres {
+		stmt = strings.ReplaceAll(stmt, "BLOB", "BYTEA")
+	}
+	if _, err := tx.Exec(stmt); err != nil {
+		return fmt.Errorf("exec node_embeddings: %w", err)
 	}
 	return nil
 }

@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -579,6 +581,204 @@ func TestBuildSemanticGraph_ConfidenceColumnDefaultsForLegacyRows(t *testing.T) 
 	}
 	if confidence != 1.0 {
 		t.Errorf("legacy row confidence = %v, want 1.0 default", confidence)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Structural embedding helpers & tests
+// ---------------------------------------------------------------------------
+
+// bytesToFloats32 deserialises a little-endian BLOB to float32 for test use.
+func bytesToFloats32(b []byte) []float32 {
+	if len(b) == 0 || len(b)%4 != 0 {
+		return nil
+	}
+	f := make([]float32, len(b)/4)
+	for i := range f {
+		f[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return f
+}
+
+// readNodeEmbeddings reads the project's embedding BLOBs from node_embeddings.
+func readNodeEmbeddings(t *testing.T, st *store.Store, projectID int64) map[int64][]float32 {
+	t.Helper()
+	rows, err := st.RawDB().QueryContext(context.Background(), `
+		SELECT ne.node_id, ne.embedding
+		FROM node_embeddings ne
+		JOIN ast_nodes n ON ne.node_id = n.id
+		JOIN source_files sf ON n.file_id = sf.id
+		WHERE sf.project_id = ?
+		ORDER BY ne.node_id`, projectID)
+	if err != nil {
+		t.Fatalf("query node_embeddings: %v", err)
+	}
+	defer rows.Close()
+
+	result := make(map[int64][]float32)
+	for rows.Next() {
+		var id int64
+		var blob []byte
+		if err := rows.Scan(&id, &blob); err != nil {
+			t.Fatalf("scan node_embedding: %v", err)
+		}
+		result[id] = bytesToFloats32(blob)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows error: %v", err)
+	}
+	return result
+}
+
+func TestBuildStructuralEmbeddings_Determinism(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	ctx := context.Background()
+
+	// First pass.
+	if err := st.BuildStructuralEmbeddings(ctx, projID); err != nil {
+		t.Fatalf("first BuildStructuralEmbeddings: %v", err)
+	}
+
+	first := readNodeEmbeddings(t, st, projID)
+	if len(first) == 0 {
+		t.Fatal("expected at least one embedding after first pass")
+	}
+
+	// Verify non-zero: at least one vector must have a non-zero element.
+	anyNonZero := false
+	for _, vec := range first {
+		for _, v := range vec {
+			if v != 0 {
+				anyNonZero = true
+				break
+			}
+		}
+		if anyNonZero {
+			break
+		}
+	}
+	if !anyNonZero {
+		t.Fatal("all embeddings are zero — structural fingerprint not computing meaningful values")
+	}
+
+	// Verify each vector is exactly 64 dimensions.
+	for id, vec := range first {
+		if len(vec) != 64 {
+			t.Errorf("node %d has %d dims, want 64", id, len(vec))
+		}
+	}
+
+	// Second pass.
+	if err := st.BuildStructuralEmbeddings(ctx, projID); err != nil {
+		t.Fatalf("second BuildStructuralEmbeddings: %v", err)
+	}
+
+	second := readNodeEmbeddings(t, st, projID)
+	if len(second) != len(first) {
+		t.Fatalf("embedding count changed: first=%d second=%d", len(first), len(second))
+	}
+
+	// Compare: same node must have identical vector.
+	for id, vec := range first {
+		vec2, ok := second[id]
+		if !ok {
+			t.Errorf("node %d missing from second pass", id)
+			continue
+		}
+		if len(vec) != len(vec2) {
+			t.Errorf("node %d vector length changed: %d vs %d", id, len(vec), len(vec2))
+			continue
+		}
+		for i := range vec {
+			if vec[i] != vec2[i] {
+				t.Errorf("node %d dimension %d: first=%v second=%v — not deterministic", id, i, vec[i], vec2[i])
+			}
+		}
+	}
+}
+
+func TestSearchSimilarNodes(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	ctx := context.Background()
+
+	// Build embeddings first.
+	if err := st.BuildStructuralEmbeddings(ctx, projID); err != nil {
+		t.Fatalf("BuildStructuralEmbeddings: %v", err)
+	}
+
+	// Read one known node's embedding — OrderService should exist.
+	embeddings := readNodeEmbeddings(t, st, projID)
+	var orderSvcID int64
+	var orderSvcEmb []float32
+	rows, err := st.RawDB().QueryContext(ctx,
+		`SELECT id FROM ast_nodes WHERE name = 'OrderService' AND node_type = 'class'`)
+	if err != nil {
+		t.Fatalf("query OrderService: %v", err)
+	}
+	if rows.Next() {
+		if err := rows.Scan(&orderSvcID); err != nil {
+			rows.Close()
+			t.Fatalf("scan OrderService id: %v", err)
+		}
+	}
+	rows.Close()
+
+	var ok bool
+	orderSvcEmb, ok = embeddings[orderSvcID]
+	if !ok {
+		t.Fatalf("OrderService (id=%d) has no embedding", orderSvcID)
+	}
+
+	// Search similar with OrderService's own embedding.
+	results, err := st.SearchSimilarNodes(ctx, orderSvcEmb, 5)
+	if err != nil {
+		t.Fatalf("SearchSimilarNodes: %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatal("SearchSimilarNodes returned empty results")
+	}
+
+	// OrderService should be #1 (cosine similarity ≈ 1.0 with itself).
+	if results[0].NodeID != orderSvcID {
+		t.Errorf("top result NodeID=%d, want OrderService id=%d; results=%+v",
+			results[0].NodeID, orderSvcID, results)
+	}
+	if results[0].Similarity < 0.999 {
+		t.Errorf("top result similarity=%v, want ≈1.0 for exact match", results[0].Similarity)
+	}
+
+	// Results should be sorted descending by similarity.
+	for i := 1; i < len(results); i++ {
+		if results[i].Similarity > results[i-1].Similarity {
+			t.Errorf("results not sorted descending: [%d]=%v > [%d]=%v",
+				i, results[i].Similarity, i-1, results[i-1].Similarity)
+		}
+	}
+}
+
+func TestBuildStructuralEmbeddings_CompactVsFlatEdgeCount(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	ctx := context.Background()
+
+	// Build embeddings.
+	if err := st.BuildStructuralEmbeddings(ctx, projID); err != nil {
+		t.Fatalf("BuildStructuralEmbeddings: %v", err)
+	}
+
+	// For the same symbol, cross-validate GetCallersCompact vs GetCallers.
+	symbols := []string{"OrderRepository", "OrderService", "OrderController"}
+	for _, sym := range symbols {
+		flat, err := st.GetCallers(ctx, sym)
+		if err != nil {
+			t.Fatalf("GetCallers(%q): %v", sym, err)
+		}
+		compact, err := st.GetCallersCompact(ctx, sym)
+		if err != nil {
+			t.Fatalf("GetCallersCompact(%q): %v", sym, err)
+		}
+		if len(compact) != len(flat) {
+			t.Errorf("symbol %q: compact=%d edges, flat=%d edges", sym, len(compact), len(flat))
+		}
 	}
 }
 
