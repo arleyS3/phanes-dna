@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/arleyS3/phanes-dna/internal/dna"
 	"github.com/charmbracelet/huh"
@@ -34,6 +35,15 @@ var menuTranslations = map[string]map[string]string{
 	},
 }
 
+// Typewrite prints text to stdout character by character with a delay.
+func Typewrite(text string, delay time.Duration) {
+	for _, r := range text {
+		fmt.Print(string(r))
+		time.Sleep(delay)
+	}
+	fmt.Println()
+}
+
 // RunInteractiveMenu presents an interactive CLI interface with arrow navigation using Huh.
 func RunInteractiveMenu() string {
 	var choice string
@@ -41,8 +51,10 @@ func RunInteractiveMenu() string {
 	lang := dna.DetectLanguage()
 	t := menuTranslations[lang]
 
-	fmt.Println("\n" + t["title"])
-	fmt.Println("==================================================")
+	fmt.Print("\n\033[1m\033[36m") // Bold Cyan
+	Typewrite(t["title"], 10*time.Millisecond)
+	fmt.Print("\033[0m")
+	fmt.Println("\033[90m======================================================================\033[0m")
 
 	form := huh.NewForm(
 		huh.NewGroup(
