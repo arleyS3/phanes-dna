@@ -2,12 +2,12 @@ package tui
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
 	"github.com/arleyS3/phanes-dna/internal/dna"
 	"github.com/charmbracelet/huh"
+	"github.com/charmbracelet/lipgloss"
 )
 
 type MenuOption struct {
@@ -59,133 +59,31 @@ func Typewrite(text string, delay time.Duration) {
 }
 
 func printDnaBanner(title string) {
-	cyan := "\033[36m"
-	gray := "\033[90m"
-	bold := "\033[1m"
-	reset := "\033[0m"
-
 	lang := dna.DetectLanguage()
 	t := menuTranslations[lang]
 
-	rows := 12
-	width := 15
-	amplitude := 3.5
-	center := 5.0
-
-	// 1. Render DNA Helix on top
-	for y := 0; y < rows; y++ {
-		theta := float64(y) * 0.55
-		x1 := int(math.Round(center + amplitude*math.Sin(theta)))
-		x2 := int(math.Round(center - amplitude*math.Sin(theta)))
-
-		z1 := math.Cos(theta)
-		z2 := -math.Cos(theta)
-
-		// Strand 1 (Cyan to Blue)
-		r1, g1, b1 := 0, 140, 180
-		if z1 >= 0 {
-			g1 = 140 + int(115*z1)
-			b1 = 180 + int(75*z1)
-		} else {
-			g1 = 140 + int(70*z1)
-			b1 = 180 + int(70*z1)
-		}
-
-		// Strand 2 (Magenta to Red)
-		r2, g2, b2 := 160, 0, 130
-		if z2 >= 0 {
-			r2 = 160 + int(95*z2)
-			b2 = 130 + int(125*z2)
-		} else {
-			r2 = 160 + int(80*z2)
-			b2 = 130 + int(80*z2)
-		}
-
-		lineRunes := make([]string, width)
-		for i := range lineRunes {
-			lineRunes[i] = " "
-		}
-
-		// Alternate biological base pairs: A-T (Green / Red) and C-G (Yellow / Blue)
-		var leftColor, rightColor string
-		if (y/2)%2 == 0 {
-			leftColor = "\033[38;2;46;204;113m"  // Green (A)
-			rightColor = "\033[38;2;231;76;60m"  // Red (T)
-		} else {
-			leftColor = "\033[38;2;241;196;15m" // Yellow (C)
-			rightColor = "\033[38;2;52;152;219m" // Blue (G)
-		}
-
-		// Swap colors if strands crossed to keep base pairs bound to correct strand
-		if x1 > x2 {
-			leftColor, rightColor = rightColor, leftColor
-		}
-
-		// Draw Bridge
-		minX, maxX := x1, x2
-		if x1 > x2 {
-			minX, maxX = x2, x1
-		}
-		mid := (minX + maxX) / 2
-		for i := minX + 1; i < maxX; i++ {
-			if i >= 0 && i < width {
-				if i <= mid {
-					lineRunes[i] = leftColor + "─" + reset
-				} else {
-					lineRunes[i] = rightColor + "─" + reset
-				}
-			}
-		}
-
-		// Shading style based on depth
-		char1 := "█"
-		if z1 < -0.4 {
-			char1 = "▒"
-		} else if z1 < 0.2 {
-			char1 = "▓"
-		}
-
-		char2 := "█"
-		if z2 < -0.4 {
-			char2 = "▒"
-		} else if z2 < 0.2 {
-			char2 = "▓"
-		}
-
-		ansiColor1 := fmt.Sprintf("\033[38;2;%d;%d;%dm", r1, g1, b1)
-		ansiColor2 := fmt.Sprintf("\033[38;2;%d;%d;%dm", r2, g2, b2)
-
-		if x1 == x2 {
-			if z1 >= z2 {
-				lineRunes[x1] = ansiColor1 + char1 + reset
-			} else {
-				lineRunes[x2] = ansiColor2 + char2 + reset
-			}
-		} else {
-			if x1 >= 0 && x1 < width {
-				lineRunes[x1] = ansiColor1 + char1 + reset
-			}
-			if x2 >= 0 && x2 < width {
-				lineRunes[x2] = ansiColor2 + char2 + reset
-			}
-		}
-
-		fmt.Println("  " + strings.Join(lineRunes, ""))
-		time.Sleep(20 * time.Millisecond) // smooth line-by-line grow animation
+	// 1. Render the top-to-bottom gradient Braille DNA double helix
+	dnaLogo := RenderDnaLogo()
+	lines := strings.Split(dnaLogo, "\n")
+	for _, line := range lines {
+		fmt.Println(line)
+		time.Sleep(30 * time.Millisecond) // smooth line-by-line grow animation
 	}
 
-	// 2. Render Text Content below
+	// 2. Render Text Content below inside a beautiful Rose Pine border panel
+	details := strings.Join([]string{
+		t["desc_platform"],
+		t["desc_ai"],
+		"",
+		HeadingStyle.Render(t["core_strategies"]),
+		"  • " + t["strategy_1"],
+		"  • " + t["strategy_2"],
+		"  • " + t["strategy_3"],
+	}, "\n")
+
 	fmt.Println()
-	fmt.Println(bold + cyan + "  " + title + reset)
-	fmt.Println(gray + "  ======================================================================" + reset)
-	fmt.Println("  " + t["desc_platform"])
-	fmt.Println("  " + t["desc_ai"])
-	fmt.Println()
-	fmt.Println("  " + bold + t["core_strategies"] + reset)
-	fmt.Println(gray + "  • " + t["strategy_1"] + reset)
-	fmt.Println(gray + "  • " + t["strategy_2"] + reset)
-	fmt.Println(gray + "  • " + t["strategy_3"] + reset)
-	fmt.Println(gray + "  ======================================================================" + reset)
+	fmt.Println("  " + TitleStyle.Render(title))
+	fmt.Println(lipgloss.NewStyle().MarginLeft(2).Render(PanelStyle.Render(details)))
 	fmt.Println()
 }
 
@@ -197,6 +95,13 @@ func RunInteractiveMenu() string {
 	t := menuTranslations[lang]
 
 	printDnaBanner(t["title"])
+
+	// Customise huh theme to match Rose Pine palette
+	theme := huh.ThemeBase()
+	theme.Focused.Title = TitleStyle
+	theme.Focused.SelectedOption = SelectedStyle
+	theme.Focused.UnselectedOption = UnselectedStyle
+	theme.Focused.Base = lipgloss.NewStyle().PaddingLeft(2)
 
 	form := huh.NewForm(
 		huh.NewGroup(
@@ -211,7 +116,7 @@ func RunInteractiveMenu() string {
 				).
 				Value(&choice),
 		),
-	)
+	).WithTheme(theme)
 
 	err := form.Run()
 	if err != nil {
