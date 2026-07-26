@@ -524,6 +524,215 @@ func TestHandleReviewArchitecture_CombinedCodeHealthAndArchitectureViolations(t 
 	}
 }
 
+func TestHandleGetCallersCompactFormat_DefaultOutput(t *testing.T) {
+	t.Setenv("PHANES_CONTEXT_BUDGET", "800")
+
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: "."})
+	fileID, _ := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: "main.go"})
+
+	srcID, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "callerFunc", Line: 10})
+	tgtID, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "targetFunc", Line: 20})
+
+	_, _ = st.RawDB().ExecContext(ctx, "INSERT INTO dependencies(src_node_id, tgt_node_id, dep_type) VALUES(?, ?, ?)", srcID, tgtID, "calls")
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_callers"
+	req.Params.Arguments = map[string]any{"symbol": "targetFunc"}
+
+	res, err := handlers.HandleGetCallers(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	if !strings.Contains(text, "[PHANES CONTEXT]") {
+		t.Errorf("expected [PHANES CONTEXT] header in compact output, got:\n%s", text)
+	}
+	if !strings.Contains(text, "callerFunc") {
+		t.Errorf("expected callerFunc in output, got:\n%s", text)
+	}
+}
+
+func TestHandleGetCallersCompactFormat_FlatFallback(t *testing.T) {
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: "."})
+	fileID, _ := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: "main.go"})
+
+	srcID, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "callerFunc", Line: 10})
+	tgtID, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "targetFunc", Line: 20})
+
+	_, _ = st.RawDB().ExecContext(ctx, "INSERT INTO dependencies(src_node_id, tgt_node_id, dep_type) VALUES(?, ?, ?)", srcID, tgtID, "calls")
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_callers"
+	req.Params.Arguments = map[string]any{"symbol": "targetFunc", "format": "flat"}
+
+	res, err := handlers.HandleGetCallers(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	// Flat format: just the plain "- name (path)" lines, NO [PHANES CONTEXT] header
+	if strings.Contains(text, "[PHANES CONTEXT]") {
+		t.Errorf("flat format must NOT have [PHANES CONTEXT] header, got:\n%s", text)
+	}
+	if !strings.Contains(text, "- callerFunc (main.go)") {
+		t.Errorf("expected flat format '- callerFunc (main.go)', got:\n%s", text)
+	}
+}
+
+func TestHandleGetCalleesCompactFormat_DefaultOutput(t *testing.T) {
+	t.Setenv("PHANES_CONTEXT_BUDGET", "800")
+
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: "."})
+	fileID, _ := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: "main.go"})
+
+	srcID, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "callerFunc", Line: 10})
+	tgtID, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "targetFunc", Line: 20})
+
+	_, _ = st.RawDB().ExecContext(ctx, "INSERT INTO dependencies(src_node_id, tgt_node_id, dep_type) VALUES(?, ?, ?)", srcID, tgtID, "calls")
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_callees"
+	req.Params.Arguments = map[string]any{"symbol": "callerFunc"}
+
+	res, err := handlers.HandleGetCallees(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	if !strings.Contains(text, "[PHANES CONTEXT]") {
+		t.Errorf("expected [PHANES CONTEXT] header, got:\n%s", text)
+	}
+	if !strings.Contains(text, "targetFunc") {
+		t.Errorf("expected targetFunc in output, got:\n%s", text)
+	}
+}
+
+func TestHandleGetImpactRadiusCompactFormat_DefaultOutput(t *testing.T) {
+	t.Setenv("PHANES_CONTEXT_BUDGET", "800")
+
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: "."})
+	fileID, _ := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: "main.go"})
+
+	n1, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "node1", Line: 10})
+	n2, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "node2", Line: 20})
+
+	_, _ = st.RawDB().ExecContext(ctx, "INSERT INTO dependencies(src_node_id, tgt_node_id, dep_type) VALUES(?, ?, ?)", n2, n1, "calls")
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_impact_radius"
+	req.Params.Arguments = map[string]any{"symbol": "node1", "levels": float64(2)}
+
+	res, err := handlers.HandleGetImpactRadius(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	if !strings.Contains(text, "[PHANES CONTEXT]") {
+		t.Errorf("expected [PHANES CONTEXT] header, got:\n%s", text)
+	}
+	if !strings.Contains(text, "L1") {
+		t.Errorf("expected Level prefix L1 in impact radius output, got:\n%s", text)
+	}
+	if !strings.Contains(text, "node2") {
+		t.Errorf("expected node2 in output, got:\n%s", text)
+	}
+}
+
+func TestHandleGetCallersCompact_BudgetTruncation(t *testing.T) {
+	t.Setenv("PHANES_CONTEXT_BUDGET", "30")
+
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	projID, _ := st.InsertProject(ctx, &dna.Project{Name: "test", RootPath: "."})
+	fileID, _ := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: "main.go"})
+
+	// Insert multiple callers to generate enough text to exceed a tiny budget.
+	for _, name := range []string{"callerA", "callerB", "callerC"} {
+		srcID, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: name, Line: 10})
+		tgtID, _ := st.InsertASTNode(ctx, fileID, nil, &dna.ASTNode{Type: "function", Name: "targetFunc", Line: 20})
+		_, _ = st.RawDB().ExecContext(ctx, "INSERT INTO dependencies(src_node_id, tgt_node_id, dep_type) VALUES(?, ?, ?)", srcID, tgtID, "calls")
+	}
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "get_callers"
+	req.Params.Arguments = map[string]any{"symbol": "targetFunc"}
+
+	res, err := handlers.HandleGetCallers(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", getResultText(res))
+	}
+
+	text := getResultText(res)
+	// The budget is small enough to cause truncation.
+	// We verify by checking EstimateTokens stays within budget.
+	if got := dna.EstimateTokens(text); got > 30 {
+		t.Fatalf("response exceeded configured budget: %d tokens\n---\n%s", got, text)
+	}
+	if !strings.Contains(text, "budget=30") {
+		t.Errorf("response must disclose the budget, got:\n%s", text)
+	}
+	if !strings.Contains(text, "…") {
+		t.Errorf("expected truncation marker in budget-limited output, got:\n%s", text)
+	}
+}
+
 func TestHandleGetContextTelepathy(t *testing.T) {
 	st, err := store.NewStore(":memory:")
 	if err != nil {
