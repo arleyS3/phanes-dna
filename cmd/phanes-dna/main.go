@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -99,6 +100,24 @@ func main() {
 			os.Args = []string{os.Args[0], action}
 			main()
 		}
+	case "create-checkpoint":
+		if len(os.Args) < 3 {
+			fmt.Println("Usage: phanes-dna create-checkpoint <name>")
+			os.Exit(1)
+		}
+		runCreateCheckpoint(st, os.Args[2])
+	case "restore-checkpoint":
+		if len(os.Args) < 3 {
+			fmt.Println("Usage: phanes-dna restore-checkpoint <name>")
+			os.Exit(1)
+		}
+		runRestoreCheckpoint(st, os.Args[2])
+	case "list-checkpoints":
+		runListCheckpoints(st)
+	case "review-degradation":
+		runReviewDegradation(st)
+	case "heatmap":
+		runHeatmap(st)
 	case "version":
 		fmt.Println("phanes-dna v0.5.0 (AI Agent Support + Call Graph)")
 	default:
@@ -171,6 +190,11 @@ func printUsage() {
 	fmt.Println("  phanes-dna watch [path]      Start recursive file watcher & predictive pre-warmer")
 	fmt.Println("  phanes-dna setup [agent]     Install MCP server configuration in AI Agent editors")
 	fmt.Println("  phanes-dna doctor            Execute environment health & ecosystem diagnostics")
+	fmt.Println("  phanes-dna create-checkpoint <name> Save current dependency graph checkpoint")
+	fmt.Println("  phanes-dna restore-checkpoint <name> Restore graph from a saved checkpoint")
+	fmt.Println("  phanes-dna list-checkpoints  List all saved checkpoints")
+	fmt.Println("  phanes-dna review-degradation Compare current architecture to last checkpoint")
+	fmt.Println("  phanes-dna heatmap           Show heatmap of dependency changes over time")
 	fmt.Println("  phanes-dna version           Show binary version")
 }
 
@@ -576,5 +600,137 @@ func runWatch(st *store.Store) {
 	if err := w.Start(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "Watcher stopped with error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func runCreateCheckpoint(st *store.Store, name string) {
+	ctx := context.Background()
+	proj, err := st.GetProjectByPath(ctx, ".")
+	if err != nil || proj == nil {
+		projs, _ := st.ListProjects(ctx)
+		if len(projs) > 0 {
+			proj = projs[0]
+		} else {
+			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
+			os.Exit(1)
+		}
+	}
+	if err := st.CreateCheckpoint(ctx, proj.ID, name); err != nil {
+		fmt.Printf("❌ Failed to create checkpoint: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("✅ Checkpoint '%s' created successfully for project '%s'!\n", name, proj.Name)
+}
+
+func runRestoreCheckpoint(st *store.Store, name string) {
+	ctx := context.Background()
+	proj, err := st.GetProjectByPath(ctx, ".")
+	if err != nil || proj == nil {
+		projs, _ := st.ListProjects(ctx)
+		if len(projs) > 0 {
+			proj = projs[0]
+		} else {
+			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
+			os.Exit(1)
+		}
+	}
+	if err := st.RestoreCheckpoint(ctx, proj.ID, name); err != nil {
+		fmt.Printf("❌ Failed to restore checkpoint: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("✅ Project state successfully restored from checkpoint '%s'!\n", name)
+}
+
+func runListCheckpoints(st *store.Store) {
+	ctx := context.Background()
+	proj, err := st.GetProjectByPath(ctx, ".")
+	if err != nil || proj == nil {
+		projs, _ := st.ListProjects(ctx)
+		if len(projs) > 0 {
+			proj = projs[0]
+		} else {
+			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
+			os.Exit(1)
+		}
+	}
+	list, err := st.ListCheckpoints(ctx, proj.ID)
+	if err != nil {
+		fmt.Printf("❌ Failed to list checkpoints: %v\n", err)
+		os.Exit(1)
+	}
+	if len(list) == 0 {
+		fmt.Println("No checkpoints found.")
+		return
+	}
+	fmt.Println("Saved Checkpoints:")
+	for _, name := range list {
+		fmt.Printf("- %s\n", name)
+	}
+}
+
+func runReviewDegradation(st *store.Store) {
+	ctx := context.Background()
+	proj, err := st.GetProjectByPath(ctx, ".")
+	if err != nil || proj == nil {
+		projs, _ := st.ListProjects(ctx)
+		if len(projs) > 0 {
+			proj = projs[0]
+		} else {
+			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
+			os.Exit(1)
+		}
+	}
+	degradations, err := st.CompareDegradation(ctx, proj.ID)
+	if err != nil {
+		fmt.Printf("❌ Error checking degradation: %v\n", err)
+		os.Exit(1)
+	}
+	if len(degradations) == 0 {
+		fmt.Println("✅ No architectural degradation detected compared to the last checkpoint.")
+		return
+	}
+	fmt.Println("🚨 ARCHITECTURAL DEGRADATION DETECTED:")
+	for _, deg := range degradations {
+		fmt.Printf("- %s\n", deg)
+	}
+}
+
+func runHeatmap(st *store.Store) {
+	ctx := context.Background()
+	proj, err := st.GetProjectByPath(ctx, ".")
+	if err != nil || proj == nil {
+		projs, _ := st.ListProjects(ctx)
+		if len(projs) > 0 {
+			proj = projs[0]
+		} else {
+			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
+			os.Exit(1)
+		}
+	}
+	heatmap, err := st.GetDependencyHeatmap(ctx, proj.ID)
+	if err != nil {
+		fmt.Printf("❌ Error calculating heatmap: %v\n", err)
+		os.Exit(1)
+	}
+	if len(heatmap) == 0 {
+		fmt.Println("No dependency churn found. You need at least 2 checkpoints to compute the heatmap.")
+		return
+	}
+
+	type entry struct {
+		edge  string
+		count int
+	}
+	var entries []entry
+	for k, v := range heatmap {
+		entries = append(entries, entry{k, v})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].count > entries[j].count
+	})
+
+	fmt.Println("🔥 DEPENDENCY HEATMAP (Edge Churn Frequency):")
+	for _, e := range entries {
+		fmt.Printf("  %d changes: %s\n", e.count, e.edge)
 	}
 }

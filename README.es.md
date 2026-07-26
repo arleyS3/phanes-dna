@@ -2,12 +2,12 @@
 
 <h1>Phanes DNA</h1>
 
-<p><strong>Phanes DNA — Arquitecto de Software Residente y Plataforma de Gobernanza de Contexto para Agentes IA.</strong></p>
+<p><strong>Phanes DNA — Arquitecto de Software Residente y Plataforma de Gobernanza de Contexto para Agentes de Código.</strong></p>
 
 <p>
-<a href="LICENSE"><img src="https://img.shields.io/badge/Licencia-MIT-blue.svg" alt="Licencia: MIT"></a>
 <img src="https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white" alt="Go 1.25+">
-<img src="https://img.shields.io/badge/Servidor_MCP-stdio-purple" alt="Servidor MCP">
+<img src="https://img.shields.io/badge/MCP-stdio-purple" alt="Servidor MCP">
+<img src="https://img.shields.io/badge/SQLite-zero--CGO-blue" alt="SQLite sin CGO">
 <img src="https://img.shields.io/badge/plataforma-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="Plataforma">
 </p>
 
@@ -17,50 +17,63 @@
 
 ## ¿Qué hace Phanes DNA?
 
-**Phanes DNA** es una plataforma sin dependencias externas que actúa como un arquitecto de software residente. Descubre, indexa y comprime reglas arquitectónicas y árboles sintácticos (AST) de repositorios multi-stack, sirviéndolos a asistentes de desarrollo basados en IA a través del protocolo estándar Model Context Protocol (MCP).
+**Phanes DNA** es una plataforma sin dependencias externas que actúa como un arquitecto de software residente. Descubre, indexa y comprime reglas arquitectónicas y estructura AST de repositorios multi-stack, sirviéndoselas a asistentes de código basados en IA a través del Model Context Protocol (MCP).
 
-**El Problema**: Los agentes de código pierden el contexto arquitectónico entre sesiones, violando los límites de capa (por ejemplo, llamando a consultas SQL directas en un controlador de UI o salteándose la capa de servicios).
+**El Problema**: Los agentes de código pierden el contexto arquitectónico entre sesiones. Violan los límites de capa — llamando a consultas SQL directas desde un controlador, saltándose la capa de servicios, o importando desde paquetes prohibidos. Cada sesión arranca en frío.
 
-**La Solución**: Phanes DNA analiza el repositorio, aplica reglas de gobernanza mediante almacenamiento en SQLite, entrega el contexto como **fichas de símbolo bajo un techo duro de tokens** (payloads 91,6% más chicos que el contexto de archivo completo, medido sobre este repo), aplica **Caveman Filtering** a la prosa arquitectónica y protege el código mediante Git Hooks y GitHub Actions.
+**La Solución**: Phanes DNA analiza el repositorio, indexa un grafo semántico de dependencias (consciente de anotaciones, acotado por imports), comprime el contexto en **fichas de símbolo bajo un techo duro de tokens** (91,6% menos que el archivo completo), aplica **Caveman Filtering** a la prosa arquitectónica, y protege el código mediante hooks de Git.
 
-**No requiere LLM propio**: Phanes DNA no llama, configura ni depende de ningún proveedor de IA propio (Ollama, Gemini, Anthropic, etc.). Es un servidor de herramientas MCP puro — el agente de codificación que se conecta a él (Claude, Cursor, OpenCode, Kiro, Codex, ...) es el único LLM involucrado.
-
----
-
-## Lenguajes y Características Principales
-
-### Stacks Compatibles
-
-| Lenguaje | Motor de Parseo AST | Características |
-| --- | --- | --- |
-| **Java** | `go-tree-sitter` (gramática Java) | Árbol AST completo, anotaciones Spring Boot, clasificación de capas |
-| **Go** | Nativo `go/parser` | Estructuras, interfaces, funciones, métodos, cero dependencias |
-| **Python** | Escáner de RegEx y AST | Clases, funciones y heurísticas de capa (`.py`) |
-| **TypeScript / JS** | Escáner de RegEx y AST | Clases ES6, funciones y rutas (`.ts`, `.tsx`, `.js`, `.jsx`) |
+**No requiere LLM propio**: Phanes DNA no llama, configura ni depende de ningún proveedor de IA. Es un servidor de herramientas MCP puro — el agente de código que se conecta a él es el único LLM involucrado.
 
 ---
 
-## Capacidades Clave
+## Características Principales
 
-1. **Servidor MCP Stdio (`phanes-dna serve`)**:
-   - Expone de forma nativa las herramientas `get_project_dna` y `review_architecture` a Claude Code, Cursor, Antigravity, OpenCode, Amazon Q Developer, Kiro y Codex.
-2. **Empaquetado en Fichas de Símbolo + Presupuesto Determinista de Tokens**:
-   - El código fuente nunca se envía literal. Cada tipo o función de primer nivel se indexa como una **ficha de símbolo** (ubicación, capa, anotaciones, firmas de miembros — sin cuerpos), con **91,6% menos bytes de payload** que el contexto de archivo completo medido sobre este repositorio.
-   - Toda respuesta de `get_project_dna` está limitada por un techo duro de tokens (`PHANES_CONTEXT_BUDGET`, 800 por defecto). Si no entra, se aplica una escalera de podado fija — campos → anotaciones de miembros → anotaciones de tipo → métodos → nombres de archivo — y la respuesta declara qué escalón se usó.
-3. **Filtro Caveman de Prosa**:
-   - Elimina cortesías, hedging, conectores y artículos innecesarios de la *prosa* arquitectónica (reglas, mensajes de violación), reduciendo esas cadenas hasta un 65%. Apunta a lenguaje natural, no a código: la reducción de código viene del empaquetado en fichas.
-3. **Local Cache & Sync Engine (bundles `.dna`)**:
-   - Exporta las reglas del proyecto a un archivo comprimido ultraliviano `.dna` (~150 bytes) para sincronizar en Git y compartir límites arquitectónicos entre todos los desarrolladores del equipo.
-4. **Integración con Git Hooks**:
-   - Instala hooks pre-commit y pre-push (`phanes-dna hooks install`) para detener violaciones arquitectónicas en milisegundos antes de confirmar el código.
-5. **Bot de CI para GitHub Actions**:
-   - Ejecuta `phanes-dna review --ci` en Pull Requests para publicar anotaciones de errores de capa directamente en la interfaz de GitHub.
-6. **Instalador en Un Comando (`phanes-dna setup`)**:
-   - Configura automáticamente la entrada MCP stdio en los archivos de configuración de Antigravity, OpenCode, Claude Desktop, Cursor, Amazon Q Developer y Kiro.
+### Fichas de Símbolo + Presupuesto Determinista de Tokens
+
+- El código fuente nunca se envía completo. Cada tipo o función de primer nivel se indexa como una **ficha de símbolo**: archivo, capa, anotaciones, firmas de miembros — sin cuerpos.
+- Los payloads miden **91,6% menos bytes** que el archivo completo (medido sobre este repositorio).
+- Cada respuesta de `get_project_dna` está limitada por `PHANES_CONTEXT_BUDGET` (800 tokens por defecto).
+- Si no entra, se aplica una escalera de podado fija y la respuesta declara qué escalón se usó.
+
+### Grafo de Dependencias Semánticas
+
+- 6 tipos de aristas con confianza: `injects` (1.0), `extends`/`implements` (1.0), `exposes` (1.0), `persists` (0.95), `uses` (0.9).
+- **Resolución acotada por imports**: solo los símbolos del mismo archivo, mismo paquete, o importados explícitamente generan aristas. Comentarios y strings nunca producen falsos positivos.
+- 33 aristas en 15.5ms vs 641 en 3.79s con el viejo resolvedor por regex.
+
+### Parseo Multi-Stack
+
+| Lenguaje | Motor | Qué extrae |
+|---|---|---|
+| **Java** | `go-tree-sitter` | Clases, interfaces, records, enums, métodos, campos, anotaciones, constructores, supertipos, clasificación de capas |
+| **Go** | `go/parser` nativo | Structs, interfaces, funciones, métodos (con receiver), tipos de campos, imports |
+| **Python** | `go-tree-sitter` | Clases, funciones, heurísticas de capa |
+| **TypeScript / JS** | `go-tree-sitter` | Clases, funciones, comentarios JSDoc |
+
+### Filtro Caveman de Prosa
+
+Elimina cortesías, hedging, conectores y artículos innecesarios de la prosa arquitectónica (reglas, mensajes de violación), reduciendo esas cadenas hasta un 65%. Apunta al lenguaje natural — la reducción de código viene de las fichas de símbolo.
+
+### Estimador Determinista de Tokens
+
+Usa `max(ceil(runes/4), words)` — estable, reproducible, independiente de cualquier tokenizador externo.
+
+### Integración con Git Hooks
+
+Instala hooks pre-commit y pre-push (`phanes-dna hooks install`) para bloquear violaciones arquitectónicas en milisegundos. Valida mensajes de commit contra Conventional Commits.
+
+### Telepatía Predictiva de Contexto
+
+Cuando el watcher detecta cambios, re-indexa el archivo afectado y pre-calienta un bundle de contexto predictivo. Los agentes MCP pueden leerlo al instante a través de un recurso dedicado.
+
+### Setup MCP en Un Comando
+
+`phanes-dna setup` configura automáticamente MCP stdio para **Claude Desktop**, **Cursor**, **Antigravity**, **OpenCode**, **Amazon Q Developer** y **Kiro**.
 
 ---
 
-## Guía Rápida de Inicio
+## Guía Rápida
 
 ### Instalación Recomendada
 
@@ -76,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/arleyS3/phanes-dna/main/scripts/ins
 irm https://raw.githubusercontent.com/arleyS3/phanes-dna/main/scripts/install.ps1 | iex
 ```
 
-### Compilación e Instalación desde el Código Fuente
+### Compilar desde Código Fuente
 
 Requiere **Go 1.25+**:
 
@@ -86,11 +99,24 @@ cd phanes-dna
 go build -o phanes-dna ./cmd/phanes-dna
 ```
 
+### Primer Uso
+
+```bash
+# Ejecutar diagnósticos de salud
+phanes-dna doctor
+
+# Analizar el proyecto
+phanes-dna analyze .
+
+# Revisar violaciones arquitectónicas
+phanes-dna review
+```
+
 ---
 
 ## Interfaz Interactiva de Terminal (TUI)
 
-Simplemente ejecuta `phanes-dna` sin argumentos para abrir el menú interactivo CLI:
+Ejecutá `phanes-dna` sin argumentos para abrir el menú interactivo:
 
 ```bash
 phanes-dna
@@ -101,29 +127,41 @@ phanes-dna
 ## Referencia de Comandos CLI
 
 | Comando | Descripción |
-| --- | --- |
+|---|---|
 | `phanes-dna` | Abre la interfaz de menú interactivo |
-| `phanes-dna analyze [ruta]` | Escanea e indexa archivos del proyecto en la base SQLite local |
-| `phanes-dna review [--strict] [--ci]` | Evalúa el cumplimiento arquitectónico y reglas de capa |
-| `phanes-dna serve` | Inicia el servidor MCP stdio para agentes de IA |
-| `phanes-dna export [salida.dna]` | Exporta las reglas a un archivo comprimido `.dna` |
-| `phanes-dna import <archivo.dna>` | Importa un bundle `.dna` a la base de datos local |
-| `phanes-dna setup [agente]` | Autoconfigura MCP para asistentes de IA (`claude`, `cursor`, `antigravity`, `opencode`, `amazonq`, `kiro`, `all`) |
-| `phanes-dna hooks install` | Instala hooks de Git pre-commit y pre-push |
-| `phanes-dna doctor` | Ejecuta diagnósticos de salud del entorno y ecosistema |
+| `phanes-dna analyze [ruta]` | Escanea e indexa archivos en la base SQLite local y construye el grafo semántico |
+| `phanes-dna serve` | Inicia el servidor MCP stdio para agentes de IA (incluye file watcher) |
+| `phanes-dna watch [ruta]` | Inicia el watcher de archivos con pre-calentamiento predictivo de contexto |
+| `phanes-dna review [--strict] [--ci]` | Evalúa cumplimiento arquitectónico, reglas de capa, naming conventions y code health |
+| `phanes-dna graph` | Genera diagrama Mermaid de arquitectura en `PHANES_ARCHITECTURE.md` |
+| `phanes-dna setup [agente]` | Autoconfigura MCP para asistentes de IA |
+| `phanes-dna setup-rules` | Cuestionario interactivo para generar `PHANES_RULES.md` |
+| `phanes-dna hooks install\|uninstall [tipo]` | Instala o remueve hooks de Git (pre-commit, commit-msg, pre-push, post-commit) |
+| `phanes-dna review-commit <archivo>` | Valida un mensaje de commit contra las convenciones del proyecto |
+| `phanes-dna review-commit-sha <sha>` | Valida un commit existente por su SHA |
+| `phanes-dna create-checkpoint <nombre>` | Guarda una instantánea (checkpoint) del grafo de dependencias actual |
+| `phanes-dna restore-checkpoint <nombre>` | Restaura el grafo de dependencias desde un checkpoint guardado |
+| `phanes-dna list-checkpoints` | Lista todos los checkpoints de dependencias del proyecto guardados |
+| `phanes-dna review-degradation` | Compara la arquitectura y los ciclos actuales con el último checkpoint |
+| `phanes-dna heatmap` | Muestra los cambios de dependencias y su frecuencia de modificación en el tiempo |
+| `phanes-dna doctor` | Ejecuta diagnósticos de salud del entorno |
 | `phanes-dna version` | Muestra la versión del binario |
 
 ---
 
-## Configuración de Integración MCP
+## Integración MCP
 
-Ejecuta el instalador automático:
+### Configuración Automática
 
 ```bash
 phanes-dna setup
 ```
 
-O agrega manualmente la entrada al archivo JSON de MCP de tu agente:
+Seleccioná tu agente del menú interactivo. Reiniciá el agente para que descubra las herramientas.
+
+### Configuración Manual
+
+Agregá esto a la configuración MCP de tu agente:
 
 ```json
 {
@@ -134,6 +172,63 @@ O agrega manualmente la entrada al archivo JSON de MCP de tu agente:
     }
   }
 }
+```
+
+### Herramientas MCP Disponibles
+
+| Herramienta | Descripción |
+|---|---|
+| `get_project_dna(query)` | Búsqueda por keywords sobre fichas de símbolo indexadas, con techo duro de tokens |
+| `review_architecture()` | Devuelve violaciones de capa, problemas de code health, breaches de naming |
+| `setup_project_rules(markdown)` | Escribe/actualiza `PHANES_RULES.md` y sincroniza reglas en SQLite |
+| `get_callers(symbol)` | Recorre el grafo semántico hacia arriba (quién llama/usar este símbolo) |
+| `get_callees(symbol)` | Recorre el grafo semántico hacia abajo (qué usa este símbolo) |
+| `get_impact_radius(symbol, niveles)` | Traza callers transitivos (radio de explosión) hasta N niveles |
+| `validate_code(ruta, contenido)` | Valida imports propuestos contra restricciones + compilación en sandbox |
+| `get_context_telepathy(archivo)` | Obtiene el bundle de contexto predictivo pre-calentado |
+
+---
+
+## Variables de Entorno
+
+| Variable | Default | Descripción |
+|---|---|---|
+| `PHANES_DB_PATH` | `phanes.db` | Ruta a la base de datos SQLite |
+| `PHANES_CONTEXT_BUDGET` | `800` | Techo duro de tokens para respuestas de `get_project_dna` |
+| `PHANES_WATCHER_MODE` | `fsnotify` (auto-detecta watchman) | Modo del file watcher: `fsnotify`, `watchman` o `git` |
+
+---
+
+## Arquitectura
+
+```
+phanes-dna analyze
+  │
+  ├── filepath.Walk
+  │     └── Registry.GetAnalyzer(path) → Analyzer.AnalyzeFile(path) → SourceFile
+  │           ├── store.InsertSourceFile()
+  │           ├── store.InsertASTNode()
+  │           └── store.InsertChunk()     ← fichas de símbolo
+  │
+  └── store.BuildSemanticGraph()
+        └── resolución import-scoped → tabla dependencies
+
+phanes-dna serve
+  ├── watcher (fsnotify en background, re-indexado incremental)
+  └── mcp.ServeStdio()
+        └── El agente llama herramientas MCP → handlers → store → budget-fitting → respuesta
+
+Paquetes internos:
+  analyzer/     → Parseo AST multi-stack (tree-sitter + go/parser)
+  dna/          → Modelos de dominio, fichas de símbolo, compresión Caveman, budget de tokens
+  doctor/       → Diagnósticos de salud del entorno
+  generator/    → Scaffolding de código siguiendo convenciones del proyecto
+  githooks/     → Instalación y validación de hooks de Git
+  mcp/          → Servidor MCP stdio con gobernanza de presupuesto de tokens
+  setup/        → Instalador de configuración de agentes y generación de reglas
+  store/        → Persistencia SQLite, grafo semántico, similitud vectorial, code health
+  tui/          → Interfaz de terminal interactiva
+  watcher/      → File watcher con fsnotify y re-indexado incremental con debounce
 ```
 
 ---

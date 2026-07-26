@@ -129,7 +129,22 @@ done
 exit 0
 `
 
-// InstallHooks escribe los scripts de los hooks de git (pre-commit, commit-msg, y pre-push) en la carpeta gitDir/hooks.
+const postCommitScript = `#!/bin/sh
+# Phanes DNA post-commit hook
+# Resolve phanes-dna binary path (prioritize local dev binary)
+PHANES_BIN="phanes-dna"
+if [ -x "./phanes-dna" ]; then
+  PHANES_BIN="./phanes-dna"
+elif [ -x "$HOME/.phanes-dna/bin/phanes-dna" ]; then
+  PHANES_BIN="$HOME/.phanes-dna/bin/phanes-dna"
+fi
+
+# Create a checkpoint of the current project state named after the new commit SHA
+COMMIT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "latest")
+$PHANES_BIN create-checkpoint "commit-$COMMIT_SHA"
+`
+
+// InstallHooks escribe los scripts de los hooks de git (pre-commit, commit-msg, pre-push, y post-commit) en la carpeta gitDir/hooks.
 func InstallHooks(gitDir string, hookType string) error {
 	hooksDir := filepath.Join(gitDir, ".git", "hooks")
 	if _, err := os.Stat(filepath.Join(gitDir, ".git")); os.IsNotExist(err) {
@@ -169,6 +184,14 @@ func InstallHooks(gitDir string, hookType string) error {
 		fmt.Printf("  ✅ Installed Git hook -> %s\n", p)
 	}
 
+	if hookType == "all" || hookType == "post-commit" || hookType == "" {
+		p := filepath.Join(hooksDir, "post-commit")
+		if err := os.WriteFile(p, []byte(postCommitScript), 0755); err != nil {
+			return fmt.Errorf("write post-commit hook: %w", err)
+		}
+		fmt.Printf("  ✅ Installed Git hook -> %s\n", p)
+	}
+
 	return nil
 }
 
@@ -178,6 +201,7 @@ func UninstallHooks(gitDir string) error {
 	_ = os.Remove(filepath.Join(hooksDir, "pre-commit"))
 	_ = os.Remove(filepath.Join(hooksDir, "commit-msg"))
 	_ = os.Remove(filepath.Join(hooksDir, "pre-push"))
+	_ = os.Remove(filepath.Join(hooksDir, "post-commit"))
 	fmt.Println("  🗑️ Removed Phanes DNA Git hooks.")
 	return nil
 }
