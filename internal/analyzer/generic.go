@@ -90,6 +90,7 @@ func (a *GenericAnalyzer) AnalyzeFile(path string) (*dna.SourceFile, error) {
 		walker.walk(root, source, sf)
 	}
 
+	applyCriticalTags(sf, path)
 	return sf, nil
 }
 

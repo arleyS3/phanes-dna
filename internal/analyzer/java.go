@@ -72,6 +72,7 @@ func AnalyzeFile(path string) (*dna.SourceFile, error) {
 		}
 	}
 
+	applyCriticalTags(file, path)
 	return file, nil
 }
 

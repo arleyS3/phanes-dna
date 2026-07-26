@@ -10,20 +10,47 @@ import (
 
 	"github.com/arleyS3/phanes-dna/internal/analyzer"
 	"github.com/arleyS3/phanes-dna/internal/dna"
+	"github.com/arleyS3/phanes-dna/internal/observability"
 	"github.com/arleyS3/phanes-dna/internal/store"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+type HandlerOptions struct {
+	ContextBudget int
+	Compression   dna.CompressionOptions
+	Metrics       *observability.Metrics
+}
+
 type DNAHandlers struct {
-	Store     *store.Store
-	ProjectID int64
+	Store         *store.Store
+	ProjectID     int64
+	ContextBudget int
+	Compression   dna.CompressionOptions
+	Metrics       *observability.Metrics
 }
 
 func NewDNAHandlers(st *store.Store, projectID int64) *DNAHandlers {
-	return &DNAHandlers{
-		Store:     st,
-		ProjectID: projectID,
+	return NewDNAHandlersWithOptions(st, projectID, HandlerOptions{})
+}
+
+func NewDNAHandlersWithOptions(st *store.Store, projectID int64, options HandlerOptions) *DNAHandlers {
+	if options.ContextBudget <= 0 {
+		options.ContextBudget = contextBudget()
 	}
+	if options.Compression.Language == "" {
+		options.Compression.Language = "en"
+	}
+	if options.Metrics == nil {
+		options.Metrics = observability.Default()
+	}
+	return &DNAHandlers{Store: st, ProjectID: projectID, ContextBudget: options.ContextBudget, Compression: options.Compression, Metrics: options.Metrics}
+}
+
+func (h *DNAHandlers) contextBudget() int {
+	if h.ContextBudget > 0 {
+		return h.ContextBudget
+	}
+	return contextBudget()
 }
 
 // contextHeaderTemplate discloses the budget accounting to the agent so it knows
@@ -47,8 +74,10 @@ func contextBudget() int {
 func (h *DNAHandlers) HandleGetProjectDNA(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.Params.Arguments
 	var query string
+	var conversationID string
 	if args != nil {
 		query, _ = args["query"].(string)
+		conversationID, _ = args["conversation_id"].(string)
 	}
 	if query == "" {
 		return mcp.NewToolResultError("missing required string parameter: query"), nil
@@ -58,6 +87,22 @@ func (h *DNAHandlers) HandleGetProjectDNA(ctx context.Context, request mcp.CallT
 	topChunks, err := h.Store.SearchText(ctx, query, 25)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("text search failed: %v", err)), nil
+	}
+
+	// 2. Threading: update conversation context if ID is provided
+	if conversationID != "" {
+		_ = h.Store.SaveConversationContext(ctx, conversationID, "", "")
+	}
+
+	// 3. Long-term memory: search relevant decisions
+	decisions, _ := h.Store.GetArchitecturalDecisions(ctx, h.ProjectID, query)
+	var decisionsPrefix string
+	if len(decisions) > 0 {
+		decisionsPrefix = "💡 [PAST ARCHITECTURAL DECISIONS]:\n"
+		for _, dec := range decisions {
+			decisionsPrefix += "- " + dec + "\n"
+		}
+		decisionsPrefix += "\n"
 	}
 
 	// Proactively warn the agent if PHANES_RULES.md is missing. Kept terse on
@@ -71,33 +116,43 @@ func (h *DNAHandlers) HandleGetProjectDNA(ctx context.Context, request mcp.CallT
 		}
 	}
 
-	// 2. Enforce the deterministic token ceiling over the WHOLE response.
-	// Header and warning are charged first; when they do not fit they are dropped
-	// in a fixed order (warning, then header) so the ceiling always holds.
-	budget := contextBudget()
+	// 4. Enforce the deterministic token ceiling over the WHOLE response.
+	// Header, decisions and warning are charged first; when they do not fit they are dropped
+	// in a fixed order (decisions, then warning, then header) so the ceiling always holds.
+	budget := h.contextBudget()
 	headerCost := dna.EstimateTokens(fmt.Sprintf(contextHeaderTemplate, budget, budget, dna.StageNoMemberAnnotations, true))
 	warningCost := dna.EstimateTokens(warningPrefix)
+	decisionsCost := dna.EstimateTokens(decisionsPrefix)
 
 	withHeader := true
+
 	switch {
+	case headerCost+warningCost+decisionsCost+1 <= budget:
+		// All fit.
 	case headerCost+warningCost+1 <= budget:
-		// Both fit.
+		decisionsPrefix = ""
+		decisionsCost = 0
 	case headerCost+1 <= budget:
+		decisionsPrefix = ""
+		decisionsCost = 0
 		warningPrefix = ""
 		warningCost = 0
 	default:
+		decisionsPrefix = ""
+		decisionsCost = 0
 		warningPrefix = ""
 		warningCost = 0
 		withHeader = false
 		headerCost = 0
 	}
 
-	payloadBudget := budget - headerCost - warningCost
+	payloadBudget := budget - headerCost - warningCost - decisionsCost
 	if payloadBudget < 1 {
 		payloadBudget = 1
 	}
 
-	result := dna.FitBudget(assembleCards(topChunks, payloadBudget), payloadBudget)
+	result := dna.FitBudget(assembleCards(topChunks, payloadBudget), payloadBudget, query)
+	h.Metrics.ObservePrune(result.Stage)
 
 	body := result.Text
 	if body == "" {
@@ -109,7 +164,7 @@ func (h *DNAHandlers) HandleGetProjectDNA(ctx context.Context, request mcp.CallT
 		header = fmt.Sprintf(contextHeaderTemplate, budget, result.Tokens, result.Stage, result.Truncated)
 	}
 
-	return mcp.NewToolResultText(warningPrefix + header + body), nil
+	return mcp.NewToolResultText(decisionsPrefix + warningPrefix + header + body), nil
 }
 
 // assembleCards concatenates matched cards, dropping repeated file headers, and
@@ -159,6 +214,7 @@ func (h *DNAHandlers) HandleReviewArchitecture(ctx context.Context, request mcp.
 	if len(violations) == 0 {
 		return mcp.NewToolResultText("✅ No architecture violations detected in project."), nil
 	}
+	h.Metrics.ObserveViolations(violations)
 
 	var result string
 	for i, v := range violations {
@@ -349,13 +405,15 @@ func (h *DNAHandlers) HandleGetContextTelepathy(ctx context.Context, request mcp
 		return mcp.NewToolResultError("missing required string parameter: active_file"), nil
 	}
 
-	budget := contextBudget()
+	budget := h.contextBudget()
 
 	// 1. Check predicted_bundles table first
 	bundle, err := h.Store.GetPredictedBundle(ctx, h.ProjectID, activeFile)
 	if err == nil && bundle != "" {
+		h.Metrics.ObserveCache(true)
 		return mcp.NewToolResultText(bundle), nil
 	}
+	h.Metrics.ObserveCache(false)
 
 	// 2. Fallback: dynamically predict context bundle
 	bundle, err = h.Store.PredictContextBundle(ctx, h.ProjectID, activeFile, budget)
@@ -389,4 +447,77 @@ func (h *DNAHandlers) HandleReadTelepathyContext(ctx context.Context, request mc
 			Text: bundle,
 		},
 	}, nil
+}
+
+func (h *DNAHandlers) HandleRecordArchitecturalDecision(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := request.Params.Arguments
+	var convID, decisionText, tags string
+	if args != nil {
+		convID, _ = args["conversation_id"].(string)
+		decisionText, _ = args["decision_text"].(string)
+		tags, _ = args["tags"].(string)
+	}
+	if decisionText == "" {
+		return mcp.NewToolResultError("missing required string parameter: decision_text"), nil
+	}
+
+	err := h.Store.RecordArchitecturalDecision(ctx, h.ProjectID, convID, decisionText, tags)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to record decision: %v", err)), nil
+	}
+
+	return mcp.NewToolResultText("✅ Architectural decision recorded successfully in long-term memory!"), nil
+}
+
+func (h *DNAHandlers) HandleCreateCheckpoint(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := request.Params.Arguments
+	var name string
+	if args != nil {
+		name, _ = args["checkpoint_name"].(string)
+	}
+	if name == "" {
+		return mcp.NewToolResultError("missing required string parameter: checkpoint_name"), nil
+	}
+
+	err := h.Store.CreateCheckpoint(ctx, h.ProjectID, name)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to create checkpoint: %v", err)), nil
+	}
+
+	return mcp.NewToolResultText(fmt.Sprintf("✅ Project state checkpoint '%s' created successfully!", name)), nil
+}
+
+func (h *DNAHandlers) HandleRestoreCheckpoint(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := request.Params.Arguments
+	var name string
+	if args != nil {
+		name, _ = args["checkpoint_name"].(string)
+	}
+	if name == "" {
+		return mcp.NewToolResultError("missing required string parameter: checkpoint_name"), nil
+	}
+
+	err := h.Store.RestoreCheckpoint(ctx, h.ProjectID, name)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to restore checkpoint: %v", err)), nil
+	}
+
+	return mcp.NewToolResultText(fmt.Sprintf("✅ Project state successfully restored from checkpoint '%s'!", name)), nil
+}
+
+func (h *DNAHandlers) HandleListCheckpoints(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	checkpoints, err := h.Store.ListCheckpoints(ctx, h.ProjectID)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to list checkpoints: %v", err)), nil
+	}
+
+	if len(checkpoints) == 0 {
+		return mcp.NewToolResultText("No saved checkpoints found for this project."), nil
+	}
+
+	var result string
+	for _, name := range checkpoints {
+		result += fmt.Sprintf("- %s\n", name)
+	}
+	return mcp.NewToolResultText(result), nil
 }

@@ -38,7 +38,7 @@ var (
 )
 
 func TestFitBudget_FitsWithoutPruning(t *testing.T) {
-	res := FitBudget(budgetFixture, 10000)
+	res := FitBudget(budgetFixture, 10000, "")
 
 	if res.Stage != StageFull {
 		t.Fatalf("expected StageFull, got %v", res.Stage)
@@ -70,7 +70,7 @@ func TestFitBudget_LadderStages(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			budget := EstimateTokens(tt.want)
-			res := FitBudget(budgetFixture, budget)
+			res := FitBudget(budgetFixture, budget, "")
 
 			if res.Stage != tt.wantStage {
 				t.Fatalf("stage = %v, want %v (budget %d)\n---\n%s", res.Stage, tt.wantStage, budget, res.Text)
@@ -86,7 +86,7 @@ func TestFitBudget_LadderStages(t *testing.T) {
 }
 
 func TestFitBudget_DropsFieldsBeforeMethods(t *testing.T) {
-	res := FitBudget(budgetFixture, EstimateTokens(fixtureNoFields))
+	res := FitBudget(budgetFixture, EstimateTokens(fixtureNoFields), "")
 
 	if strings.Contains(res.Text, " x:") {
 		t.Fatalf("field lines must be gone:\n%s", res.Text)
@@ -99,7 +99,7 @@ func TestFitBudget_DropsFieldsBeforeMethods(t *testing.T) {
 func TestFitBudget_NeverExceedsBudget(t *testing.T) {
 	max := EstimateTokens(budgetFixture)
 	for budget := 1; budget <= max+5; budget++ {
-		res := FitBudget(budgetFixture, budget)
+		res := FitBudget(budgetFixture, budget, "")
 		if got := EstimateTokens(res.Text); got > budget {
 			t.Fatalf("budget %d exceeded: %d tokens\n---\n%s", budget, got, res.Text)
 		}
@@ -110,7 +110,7 @@ func TestFitBudget_NeverExceedsBudget(t *testing.T) {
 }
 
 func TestFitBudget_HardTruncationIsReported(t *testing.T) {
-	res := FitBudget(budgetFixture, 1)
+	res := FitBudget(budgetFixture, 1, "")
 
 	if !res.Truncated {
 		t.Fatal("expected Truncated=true when even StageNamesOnly overflows")
@@ -124,9 +124,9 @@ func TestFitBudget_HardTruncationIsReported(t *testing.T) {
 }
 
 func TestFitBudget_Deterministic(t *testing.T) {
-	first := FitBudget(budgetFixture, 20)
+	first := FitBudget(budgetFixture, 20, "")
 	for i := 0; i < 5; i++ {
-		got := FitBudget(budgetFixture, 20)
+		got := FitBudget(budgetFixture, 20, "")
 		if got.Text != first.Text || got.Stage != first.Stage || got.Truncated != first.Truncated {
 			t.Fatalf("FitBudget not deterministic on run %d: %+v vs %+v", i, got, first)
 		}
@@ -134,7 +134,7 @@ func TestFitBudget_Deterministic(t *testing.T) {
 }
 
 func TestFitBudget_EmptyInput(t *testing.T) {
-	res := FitBudget("", 800)
+	res := FitBudget("", 800, "")
 
 	if res.Text != "" || res.Tokens != 0 || res.Stage != StageFull || res.Truncated {
 		t.Fatalf("empty input must pass through untouched: %+v", res)
@@ -142,13 +142,44 @@ func TestFitBudget_EmptyInput(t *testing.T) {
 }
 
 func TestFitBudget_NonPositiveBudgetUsesDefault(t *testing.T) {
-	res := FitBudget(budgetFixture, 0)
+	res := FitBudget(budgetFixture, 0, "")
 
 	if got := EstimateTokens(res.Text); got > DefaultContextBudget {
 		t.Fatalf("non-positive budget must fall back to %d, got %d tokens", DefaultContextBudget, got)
 	}
 	if res.Stage != StageFull {
 		t.Fatalf("fixture fits in the default budget, expected StageFull, got %v", res.Stage)
+	}
+}
+
+func TestFitBudget_DnaCriticalPriority(t *testing.T) {
+	fixtureWithCritical := "F:app/order/OrderService.java|service\n" +
+		"C:OrderService\n" +
+		" x:OrderRepository repo @Autowired @dna-critical\n" +
+		" m:save(Order):Order @Transactional\n" +
+		" m:findById(Long):Optional<Order>"
+
+	// If we prune to NamesOnly (budget 5 tokens or less), normally the fields would be dropped.
+	// But because of @dna-critical, the field line must survive.
+	res := FitBudget(fixtureWithCritical, 30, "")
+	if !strings.Contains(res.Text, "x:OrderRepository") {
+		t.Fatalf("expected @dna-critical field to be preserved, got:\n%s", res.Text)
+	}
+}
+
+func TestFitBudget_QueryRelevance(t *testing.T) {
+	fixture := "F:app/order/OrderService.java|service\n" +
+		"C:OrderService\n" +
+		" x:OrderRepository repo @Autowired\n" +
+		" m:save(Order):Order @Transactional\n" +
+		" m:findById(Long):Optional<Order>"
+
+	// Query for 'findById'. Budget is set low to enforce pruning (say 30 tokens).
+	// Without query relevance, we would be in StageHeadersOnly (dropping both methods).
+	// With query relevance, 'findById' should be preserved.
+	res := FitBudget(fixture, 30, "find a user by id")
+	if !strings.Contains(res.Text, "findById") {
+		t.Fatalf("expected query-relevant method 'findById' to be preserved, got:\n%s", res.Text)
 	}
 }
 

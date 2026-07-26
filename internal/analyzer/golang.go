@@ -102,6 +102,7 @@ func (a *GoAnalyzer) AnalyzeFile(path string) (*dna.SourceFile, error) {
 		return true
 	})
 
+	applyCriticalTags(sf, path)
 	return sf, nil
 }
 

@@ -173,7 +173,7 @@ func (s *Store) PredictContextBundle(ctx context.Context, projectID int64, trigg
 
 	// 6. Assemble and deduplicate card headers
 	rawText := assembleScoredCards(chunks, budget)
-	result := dna.FitBudget(rawText, budget)
+	result := dna.FitBudget(rawText, budget, "")
 
 	// Cache the result
 	_ = s.SavePredictedBundle(ctx, projectID, triggerFile, result.Text)

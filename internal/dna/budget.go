@@ -66,7 +66,8 @@ type BudgetResult struct {
 // memberAnnotationRe matches trailing annotations on a member line.
 var memberAnnotationRe = regexp.MustCompile(`\s@[A-Za-z0-9_.$]+`)
 
-// FitBudget reduces canonical card text until it fits budget estimated tokens.
+// FitBudget reduces canonical card text until it fits budget estimated tokens,
+// prioritizing symbols mentioned in the query and protected by @dna-critical.
 //
 // Stages are tried in fixed order and the first one that fits wins, so the same
 // input and budget always yield byte-identical output. If even StageNamesOnly
@@ -74,7 +75,7 @@ var memberAnnotationRe = regexp.MustCompile(`\s@[A-Za-z0-9_.$]+`)
 // appended: EstimateTokens(result.Text) <= budget always holds.
 //
 // A non-positive budget falls back to DefaultContextBudget.
-func FitBudget(cardText string, budget int) BudgetResult {
+func FitBudget(cardText string, budget int, query string) BudgetResult {
 	if budget <= 0 {
 		budget = DefaultContextBudget
 	}
@@ -82,14 +83,16 @@ func FitBudget(cardText string, budget int) BudgetResult {
 		return BudgetResult{Text: cardText, Tokens: 0, Stage: StageFull}
 	}
 
+	keywords := extractQueryKeywords(query)
+
 	for stage := StageFull; stage <= StageNamesOnly; stage++ {
-		text := applyStage(cardText, stage)
+		text := applyStage(cardText, stage, keywords)
 		if tokens := EstimateTokens(text); tokens <= budget {
 			return BudgetResult{Text: text, Tokens: tokens, Stage: stage}
 		}
 	}
 
-	text := hardTruncate(applyStage(cardText, StageNamesOnly), budget)
+	text := hardTruncate(applyStage(cardText, StageNamesOnly, keywords), budget)
 	return BudgetResult{
 		Text:      text,
 		Tokens:    EstimateTokens(text),
@@ -99,7 +102,7 @@ func FitBudget(cardText string, budget int) BudgetResult {
 }
 
 // applyStage filters canonical card lines for a given rung of the ladder.
-func applyStage(cardText string, stage PruneStage) string {
+func applyStage(cardText string, stage PruneStage, keywords []string) string {
 	if stage == StageFull {
 		return cardText
 	}
@@ -108,6 +111,18 @@ func applyStage(cardText string, stage PruneStage) string {
 	kept := make([]string, 0, len(lines))
 
 	for _, line := range lines {
+		// User-defined priority: tags in comments
+		if strings.Contains(line, "@dna-critical") {
+			kept = append(kept, line)
+			continue
+		}
+
+		// Smart pruning based on relevance (Query-aware)
+		if isRelevant(line, keywords) {
+			kept = append(kept, line)
+			continue
+		}
+
 		switch {
 		case strings.HasPrefix(line, PrefixFile):
 			// File headers survive every stage.
@@ -176,3 +191,46 @@ func hardTruncate(text string, budget int) string {
 
 	return best
 }
+
+// extractQueryKeywords extracts relevant search keywords from the query.
+func extractQueryKeywords(query string) []string {
+	if query == "" {
+		return nil
+	}
+	words := strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return r == ' ' || r == '-' || r == '_' || r == '/' || r == '\\' || r == '.' || r == ',' || r == '(' || r == ')' || r == ':' || r == '?' || r == '!' || r == '"' || r == '\''
+	})
+
+	stopWords := map[string]bool{
+		"the": true, "a": true, "an": true, "and": true, "or": true, "but": true, "if": true, "then": true,
+		"in": true, "on": true, "at": true, "to": true, "for": true, "with": true, "by": true, "about": true,
+		"of": true, "from": true, "show": true, "me": true, "find": true, "get": true, "search": true,
+		"list": true, "how": true, "does": true, "work": true, "what": true, "why": true, "where": true,
+		"who": true, "which": true, "is": true, "are": true, "was": true, "were": true, "be": true,
+		"been": true, "have": true, "has": true, "had": true, "do": true, "doesnt": true, "dont": true,
+		"query": true, "symbols": true, "classes": true, "methods": true,
+	}
+
+	var keywords []string
+	for _, w := range words {
+		if len(w) >= 3 && !stopWords[w] {
+			keywords = append(keywords, w)
+		}
+	}
+	return keywords
+}
+
+// isRelevant reports if a line contains any query keywords.
+func isRelevant(line string, keywords []string) bool {
+	if len(keywords) == 0 {
+		return false
+	}
+	lowerLine := strings.ToLower(line)
+	for _, kw := range keywords {
+		if strings.Contains(lowerLine, kw) {
+			return true
+		}
+	}
+	return false
+}
+
