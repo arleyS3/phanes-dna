@@ -15,6 +15,7 @@ import (
 )
 
 func TestWatcherRecursiveRegistrationAndDebounce(t *testing.T) {
+	t.Setenv("PHANES_WATCHER_MODE", "fsnotify")
 	tempDir := t.TempDir()
 
 	// Create subdirs
@@ -78,7 +79,7 @@ func TestWatcherRecursiveRegistrationAndDebounce(t *testing.T) {
 	}
 
 	// Wait for the debounced watcher triggers to finish
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
 
 	mu.Lock()
 	defer mu.Unlock()

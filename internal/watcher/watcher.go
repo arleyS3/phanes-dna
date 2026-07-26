@@ -3,9 +3,11 @@ package watcher
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,11 +21,14 @@ import (
 )
 
 type Watcher struct {
-	rootPath string
-	callback func(string)
-	watcher  *fsnotify.Watcher
-	mu       sync.Mutex
-	timers   map[string]*time.Timer
+	rootPath    string
+	callback    func(string)
+	watcher     *fsnotify.Watcher
+	mu          sync.Mutex
+	timers      map[string]*time.Timer
+	useWatchman bool
+	useGitWatch bool
+	changeQueue chan string
 }
 
 // NewWatcher creates a recursive file watcher on rootPath.
@@ -34,43 +39,65 @@ func NewWatcher(rootPath string, callback func(string)) (*Watcher, error) {
 	}
 
 	return &Watcher{
-		rootPath: rootPath,
-		callback: callback,
-		watcher:  fw,
-		timers:   make(map[string]*time.Timer),
+		rootPath:    rootPath,
+		callback:    callback,
+		watcher:     fw,
+		timers:      make(map[string]*time.Timer),
+		changeQueue: make(chan string, 1000),
 	}, nil
 }
 
 // Start runs the watcher loop, exiting when context is cancelled.
 func (w *Watcher) Start(ctx context.Context) error {
-	defer w.watcher.Close()
+	go w.startQueueWorker(ctx)
 
-	// Recursively register directories
-	if err := w.watchDirRecursive(w.rootPath); err != nil {
-		return fmt.Errorf("initial watch failed: %w", err)
+	mode := strings.ToLower(os.Getenv("PHANES_WATCHER_MODE"))
+	if mode == "" {
+		if _, err := exec.LookPath("watchman"); err == nil {
+			mode = "watchman"
+		} else {
+			mode = "fsnotify"
+		}
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case event, ok := <-w.watcher.Events:
-			if !ok {
-				return nil
-			}
-			w.handleEvent(event)
-		case _, ok := <-w.watcher.Errors:
-			if !ok {
-				return nil
+	switch mode {
+	case "watchman":
+		w.useWatchman = true
+		fmt.Printf("🚀 Phanes DNA: Starting file watcher using Watchman in %s...\n", w.rootPath)
+		return w.startWatchman(ctx)
+	case "git":
+		w.useGitWatch = true
+		fmt.Printf("🚀 Phanes DNA: Starting file watcher using Git-based status in %s...\n", w.rootPath)
+		return w.startGitWatch(ctx)
+	default:
+		fmt.Printf("🚀 Phanes DNA: Starting file watcher using fsnotify in %s...\n", w.rootPath)
+		defer w.watcher.Close()
+
+		if err := w.watchDirRecursive(w.rootPath); err != nil {
+			return fmt.Errorf("initial watch failed: %w", err)
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case event, ok := <-w.watcher.Events:
+				if !ok {
+					return nil
+				}
+				w.handleEventFsnotify(event)
+			case _, ok := <-w.watcher.Errors:
+				if !ok {
+					return nil
+				}
 			}
 		}
 	}
 }
 
-func (w *Watcher) handleEvent(event fsnotify.Event) {
+func (w *Watcher) handleEventFsnotify(event fsnotify.Event) {
 	path := event.Name
 
-	// 1. If it's a directory, register it recursively on creation
 	if event.Has(fsnotify.Create) {
 		info, err := os.Stat(path)
 		if err == nil && info.IsDir() {
@@ -81,24 +108,138 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 		}
 	}
 
-	// 2. If it's a file write/create, verify extension and debounce
 	if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) {
 		if w.shouldIgnore(path) {
 			return
 		}
 		ext := strings.ToLower(filepath.Ext(path))
 		if ext == ".go" || ext == ".java" || ext == ".ts" || ext == ".js" {
-			w.mu.Lock()
-			if t, ok := w.timers[path]; ok {
-				t.Stop()
+			w.changeQueue <- path
+		}
+	}
+}
+
+func (w *Watcher) startQueueWorker(ctx context.Context) {
+	pending := make(map[string]bool)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case path, ok := <-w.changeQueue:
+			if !ok {
+				return
 			}
-			w.timers[path] = time.AfterFunc(100*time.Millisecond, func() {
-				w.mu.Lock()
-				delete(w.timers, path)
-				w.mu.Unlock()
-				w.callback(path)
-			})
+			w.mu.Lock()
+			pending[path] = true
 			w.mu.Unlock()
+		case <-ticker.C:
+			w.mu.Lock()
+			if len(pending) > 0 {
+				toProcess := make([]string, 0, len(pending))
+				for p := range pending {
+					toProcess = append(toProcess, p)
+				}
+				pending = make(map[string]bool)
+				w.mu.Unlock()
+
+				// Process sequentially
+				for _, p := range toProcess {
+					w.callback(p)
+				}
+			} else {
+				w.mu.Unlock()
+			}
+		}
+	}
+}
+
+func (w *Watcher) startWatchman(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, "watchman", "watch", w.rootPath)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("watchman watch failed: %w", err)
+	}
+
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	startTime := time.Now().Unix()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			query := fmt.Sprintf(`["query", "%s", {"since": %d, "expression": ["anyof", ["suffix", "go"], ["suffix", "java"], ["suffix", "ts"], ["suffix", "js"]]}]`, w.rootPath, startTime)
+			qCmd := exec.CommandContext(ctx, "watchman", "-j")
+			qCmd.Stdin = strings.NewReader(query)
+			out, err := qCmd.Output()
+			if err == nil {
+				type watchmanFile struct {
+					Name   string `json:"name"`
+					Exists bool   `json:"exists"`
+				}
+				type watchmanResp struct {
+					Files []watchmanFile `json:"files"`
+				}
+				var resp watchmanResp
+				if json.Unmarshal(out, &resp) == nil {
+					for _, f := range resp.Files {
+						absPath := filepath.Join(w.rootPath, f.Name)
+						if !w.shouldIgnore(absPath) {
+							w.changeQueue <- absPath
+						}
+					}
+				}
+			}
+			startTime = time.Now().Unix()
+		}
+	}
+}
+
+func (w *Watcher) startGitWatch(ctx context.Context) error {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	lastChecked := time.Now()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
+			cmd.Dir = w.rootPath
+			out, err := cmd.Output()
+			if err != nil {
+				continue
+			}
+
+			lines := strings.Split(string(out), "\n")
+			for _, line := range lines {
+				if len(line) < 4 {
+					continue
+				}
+				status := line[:2]
+				relPath := strings.TrimSpace(line[3:])
+
+				if strings.Contains(status, "M") || strings.Contains(status, "A") || strings.Contains(status, "?") {
+					absPath := filepath.Join(w.rootPath, relPath)
+					if w.shouldIgnore(absPath) {
+						continue
+					}
+					ext := strings.ToLower(filepath.Ext(absPath))
+					if ext == ".go" || ext == ".java" || ext == ".ts" || ext == ".js" {
+						info, err := os.Stat(absPath)
+						if err == nil && info.ModTime().After(lastChecked) {
+							w.changeQueue <- absPath
+						}
+					}
+				}
+			}
+			lastChecked = time.Now()
 		}
 	}
 }
@@ -131,6 +272,7 @@ func (w *Watcher) shouldIgnore(path string) bool {
 	}
 	return false
 }
+
 
 // IncrementalIndex parses a single file, deletes its old database records,
 // inserts its updated AST/chunks, rebuilds the project semantic graph,
