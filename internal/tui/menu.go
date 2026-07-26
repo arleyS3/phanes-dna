@@ -18,22 +18,34 @@ type MenuOption struct {
 
 var menuTranslations = map[string]map[string]string{
 	"es": {
-		"title":   "🧬 Phanes DNA — CLI de Arquitecto de Software Residente para Agentes de IA",
-		"select":  "Seleccione una acción a ejecutar",
-		"serve":   "Iniciar Servidor MCP — Inicia el protocolo para agentes de IA",
-		"analyze": "Analizar Proyecto — Escanea e indexa el grafo de llamadas del código",
-		"setup":   "Configurar MCP para Agentes de IA — Instala en editores/CLIs",
-		"doctor":  "Ejecutar Doctor — Diagnósticos de integración con agentes",
-		"exit":    "Salir — Cerrar CLI de Phanes DNA",
+		"title":            "🧬 Phanes DNA — Arquitecto de Software Residente",
+		"select":           "Seleccione una acción a ejecutar",
+		"serve":            "Iniciar Servidor MCP — Inicia el protocolo para agentes de IA",
+		"analyze":          "Analizar Proyecto — Escanea e indexa el grafo de llamadas del código",
+		"setup":            "Configurar MCP para Agentes de IA — Instala en editores/CLIs",
+		"doctor":           "Ejecutar Doctor — Diagnósticos de integración con agentes",
+		"exit":             "Salir — Cerrar CLI de Phanes DNA",
+		"desc_platform":    "Plataforma que descubre, indexa y audita las reglas de arquitectura del proyecto.",
+		"desc_ai":          "Diseñada exclusivamente para alimentar con contexto semántico a los agentes de IA.",
+		"core_strategies":  "Estrategias principales:",
+		"strategy_1":       "Auditoría de capas y salud del código",
+		"strategy_2":       "Presupuesto de tokens y compresión Caveman",
+		"strategy_3":       "Servidor MCP por stdio y Git hooks",
 	},
 	"en": {
-		"title":   "🧬 Phanes DNA — Resident Software Architect CLI for AI Agents",
-		"select":  "Select an action to execute",
-		"serve":   "Start MCP Server — Launch the protocol for AI agents",
-		"analyze": "Analyze Project — Scan & index source code call-graph",
-		"setup":   "Setup MCP for AI Agents — Install into editors/CLIs",
-		"doctor":  "Run Doctor — Execute AI agent integration health checks",
-		"exit":    "Exit — Close Phanes DNA CLI",
+		"title":            "🧬 Phanes DNA — Resident Software Architect",
+		"select":           "Select an action to execute",
+		"serve":            "Start MCP Server — Launch the protocol for AI agents",
+		"analyze":          "Analyze Project — Scan & index source code call-graph",
+		"setup":            "Setup MCP for AI Agents — Install into editors/CLIs",
+		"doctor":           "Run Doctor — Execute AI agent integration health checks",
+		"exit":             "Exit — Close Phanes DNA CLI",
+		"desc_platform":    "Platform that discovers, indexes and audits project architecture rules.",
+		"desc_ai":          "Built exclusively to feed context semantic data to AI coding agents.",
+		"core_strategies":  "Core strategies:",
+		"strategy_1":       "Layer & code health auditing",
+		"strategy_2":       "Context budget & Caveman token reduction",
+		"strategy_3":       "Stdio MCP server & Git hooks",
 	},
 }
 
@@ -52,28 +64,17 @@ func printDnaBanner(title string) {
 	bold := "\033[1m"
 	reset := "\033[0m"
 
-	// Define right side content
-	rightSide := map[int]string{
-		1:  bold + cyan + title + reset + " -- " + bold + "Resident Software Architect" + reset,
-		2:  gray + "==========================================================" + reset,
-		4:  bold + "Resident Software Architect Platform" + reset,
-		5:  gray + "Discovers, indexes & compresses AST rules" + reset,
-		7:  bold + "Built for AI coding assistants" + reset,
-		8:  gray + "Zero-dependency AST semantic checker" + reset,
-		10: bold + "Core strategy:" + reset,
-		11: gray + "  • Layer & code health auditing" + reset,
-		12: gray + "  • Context budget & Caveman reduction" + reset,
-		13: gray + "  • Stdio MCP server & Git hooks" + reset,
-		15: gray + "==========================================================" + reset,
-	}
+	lang := dna.DetectLanguage()
+	t := menuTranslations[lang]
 
-	rows := 18
+	rows := 12
 	width := 15
 	amplitude := 3.5
 	center := 5.0
 
+	// 1. Render DNA Helix on top
 	for y := 0; y < rows; y++ {
-		theta := float64(y) * 0.48
+		theta := float64(y) * 0.55
 		x1 := int(math.Round(center + amplitude*math.Sin(theta)))
 		x2 := int(math.Round(center - amplitude*math.Sin(theta)))
 
@@ -169,12 +170,22 @@ func printDnaBanner(title string) {
 			}
 		}
 
-		// Combine left DNA strand with right side content
-		leftStrand := strings.Join(lineRunes, "")
-		rightText := rightSide[y]
-		fmt.Println("  " + leftStrand + "  " + rightText)
+		fmt.Println("  " + strings.Join(lineRunes, ""))
 		time.Sleep(20 * time.Millisecond) // smooth line-by-line grow animation
 	}
+
+	// 2. Render Text Content below
+	fmt.Println()
+	fmt.Println(bold + cyan + "  " + title + reset)
+	fmt.Println(gray + "  ======================================================================" + reset)
+	fmt.Println("  " + t["desc_platform"])
+	fmt.Println("  " + t["desc_ai"])
+	fmt.Println()
+	fmt.Println("  " + bold + t["core_strategies"] + reset)
+	fmt.Println(gray + "  • " + t["strategy_1"] + reset)
+	fmt.Println(gray + "  • " + t["strategy_2"] + reset)
+	fmt.Println(gray + "  • " + t["strategy_3"] + reset)
+	fmt.Println(gray + "  ======================================================================" + reset)
 	fmt.Println()
 }
 
