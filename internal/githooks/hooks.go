@@ -41,8 +41,15 @@ if [ -n "$staged_files" ]; then
   done
 
   if [ "$blocked" = true ]; then
-    echo "🚨 Phanes DNA: Commit blocked due to architecture/naming violations in your staged files!"
-    exit 1
+    # Detect if we should strictly block:
+    # 1. PHANES_STRICT_HOOKS is set to true
+    # 2. Or we detect an AI agent/editor environment (like PHANES_AGENT, GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, etc.)
+    if [ "$PHANES_STRICT_HOOKS" = "true" ] || [ -n "$PHANES_AGENT" ] || [ -n "$GEMINI_API_KEY" ] || [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$OPENAI_API_KEY" ]; then
+      echo "🚨 Phanes DNA: Commit blocked due to architecture/naming violations in your staged files!"
+      exit 1
+    else
+      echo "⚠️  Phanes DNA: Architecture/naming violations detected. Commit allowed (human mode). Set PHANES_STRICT_HOOKS=true to block."
+    fi
   fi
 fi
 `
@@ -111,8 +118,12 @@ do
     done
 
     if [ "$blocked" = true ]; then
-      echo "🚨 Phanes DNA: Push blocked due to architecture/naming violations in your changes!"
-      exit 1
+      if [ "$PHANES_STRICT_HOOKS" = "true" ] || [ -n "$PHANES_AGENT" ] || [ -n "$GEMINI_API_KEY" ] || [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$OPENAI_API_KEY" ]; then
+        echo "🚨 Phanes DNA: Push blocked due to architecture/naming violations in your changes!"
+        exit 1
+      else
+        echo "⚠️  Phanes DNA: Architecture/naming violations detected. Push allowed (human mode). Set PHANES_STRICT_HOOKS=true to block."
+      fi
     fi
   fi
 
@@ -121,8 +132,12 @@ do
     # Run commit message validation on each commit message
     $PHANES_BIN review-commit-sha "$commit"
     if [ $? -ne 0 ]; then
-      echo "🚨 Phanes DNA: Push blocked due to invalid commit messages!"
-      exit 1
+      if [ "$PHANES_STRICT_HOOKS" = "true" ] || [ -n "$PHANES_AGENT" ] || [ -n "$GEMINI_API_KEY" ] || [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$OPENAI_API_KEY" ]; then
+        echo "🚨 Phanes DNA: Push blocked due to invalid commit messages!"
+        exit 1
+      else
+        echo "⚠️  Phanes DNA: Invalid commit message detected for commit $commit. Push allowed (human mode)."
+      fi
     fi
   done
 done

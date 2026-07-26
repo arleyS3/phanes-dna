@@ -22,7 +22,7 @@ type ServerOptions struct {
 	Metrics            *observability.Metrics
 }
 
-type toolHandler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)
+type toolHandler = server.ToolHandlerFunc
 
 type rateLimiter struct {
 	mu     sync.Mutex
