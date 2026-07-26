@@ -172,3 +172,50 @@ import express from 'express';
 		t.Errorf("missing expected violations in results: %v", violations)
 	}
 }
+
+func TestValidateImports_JavaCustomRules(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "phanes-java-custom-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	rulesContent := `
+# Architectural Rules
+## Import Rules
+- Do not import 'com.example.shop.order.OrderRepository'
+- Do not import 'com.example.shop.order.Order'
+`
+	_ = os.WriteFile(filepath.Join(tmpDir, "PHANES_RULES.md"), []byte(rulesContent), 0644)
+
+	code := `
+package com.example.shop.payment;
+
+import com.example.shop.order.OrderRepository;
+import com.example.shop.order.Order;
+import java.util.List;
+
+public class PaymentService {}`
+
+	violations := ValidateImports(tmpDir, "PaymentService.java", code)
+	if len(violations) != 2 {
+		t.Errorf("expected 2 custom rule violations, got %d: %v", len(violations), violations)
+	}
+
+	foundRepo := false
+	foundOrder := false
+
+	for _, v := range violations {
+		if strings.Contains(v, "com.example.shop.order.OrderRepository") {
+			foundRepo = true
+		}
+		if strings.Contains(v, "com.example.shop.order.Order") {
+			foundOrder = true
+		}
+	}
+
+	if !foundRepo || !foundOrder {
+		t.Errorf("missing expected violations in results: %v", violations)
+	}
+}
+
