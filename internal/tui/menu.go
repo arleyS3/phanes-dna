@@ -68,9 +68,9 @@ func printDnaBanner(title string) {
 	}
 
 	rows := 18
-	width := 28
-	amplitude := 6.0
-	center := 10.0
+	width := 15
+	amplitude := 3.5
+	center := 5.0
 
 	for y := 0; y < rows; y++ {
 		theta := float64(y) * 0.48
@@ -172,7 +172,7 @@ func printDnaBanner(title string) {
 		// Combine left DNA strand with right side content
 		leftStrand := strings.Join(lineRunes, "")
 		rightText := rightSide[y]
-		fmt.Println("    " + leftStrand + "    " + rightText)
+		fmt.Println("  " + leftStrand + "  " + rightText)
 		time.Sleep(20 * time.Millisecond) // smooth line-by-line grow animation
 	}
 	fmt.Println()
