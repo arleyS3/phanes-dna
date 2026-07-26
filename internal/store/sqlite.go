@@ -1197,6 +1197,37 @@ func (s *Store) GetCallers(ctx context.Context, symbol string) ([]string, error)
 	return callers, rows.Err()
 }
 
+// GetCallersCompact returns structured edges for callers/consumers of a symbol,
+// including dep_type and Level (always 0 for direct edges).
+func (s *Store) GetCallersCompact(ctx context.Context, symbol string) ([]dna.GraphCompactEdge, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.name, sf.rel_path, d.dep_type
+		FROM dependencies d
+		JOIN ast_nodes s ON d.src_node_id = s.id
+		JOIN source_files sf ON s.file_id = sf.id
+		WHERE d.tgt_node_id IN (
+			SELECT id FROM ast_nodes WHERE name = ? OR name = 'Method:' || ? OR name = 'Constructor:' || ?
+		)`, symbol, symbol, symbol)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var edges []dna.GraphCompactEdge
+	for rows.Next() {
+		var name, path, depType string
+		if err := rows.Scan(&name, &path, &depType); err == nil {
+			edges = append(edges, dna.GraphCompactEdge{
+				Symbol:   name,
+				FilePath: path,
+				DepType:  depType,
+				Level:    0,
+			})
+		}
+	}
+	return edges, rows.Err()
+}
+
 // GetCallees returns a list of symbols that are called or used by the specified symbol.
 func (s *Store) GetCallees(ctx context.Context, symbol string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
@@ -1220,6 +1251,121 @@ func (s *Store) GetCallees(ctx context.Context, symbol string) ([]string, error)
 		}
 	}
 	return callees, rows.Err()
+}
+
+// GetCalleesCompact returns structured edges for symbols called/used by the
+// given symbol, including dep_type and Level.
+func (s *Store) GetCalleesCompact(ctx context.Context, symbol string) ([]dna.GraphCompactEdge, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT t.name, sf.rel_path, d.dep_type
+		FROM dependencies d
+		JOIN ast_nodes t ON d.tgt_node_id = t.id
+		JOIN source_files sf ON t.file_id = sf.id
+		WHERE d.src_node_id IN (
+			SELECT id FROM ast_nodes WHERE name = ? OR name = 'Method:' || ? OR name = 'Constructor:' || ?
+		)`, symbol, symbol, symbol)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var edges []dna.GraphCompactEdge
+	for rows.Next() {
+		var name, path, depType string
+		if err := rows.Scan(&name, &path, &depType); err == nil {
+			edges = append(edges, dna.GraphCompactEdge{
+				Symbol:   name,
+				FilePath: path,
+				DepType:  depType,
+				Level:    0,
+			})
+		}
+	}
+	return edges, rows.Err()
+}
+
+// GetImpactRadiusCompact returns structured edges for transitive callers,
+// tracking Level per edge in BFS traversal and including dep_type.
+func (s *Store) GetImpactRadiusCompact(ctx context.Context, symbol string, levels int) ([]dna.GraphCompactEdge, error) {
+	if levels <= 0 {
+		levels = 3
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name FROM ast_nodes WHERE name = ? OR name = 'Method:' || ? OR name = 'Constructor:' || ?`,
+		symbol, symbol, symbol)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var seedIDs []int64
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err == nil {
+			seedIDs = append(seedIDs, id)
+		}
+	}
+	rows.Close()
+
+	if len(seedIDs) == 0 {
+		return nil, nil
+	}
+
+	type levelItem struct {
+		id    int64
+		depth int
+	}
+	visited := make(map[int64]bool)
+	var bfq []levelItem
+	var edges []dna.GraphCompactEdge
+
+	for _, id := range seedIDs {
+		visited[id] = true
+		bfq = append(bfq, levelItem{id: id, depth: 0})
+	}
+
+	for len(bfq) > 0 {
+		curr := bfq[0]
+		bfq = bfq[1:]
+
+		if curr.depth >= levels {
+			continue
+		}
+
+		nextLevel := curr.depth + 1
+
+		rowsC, err := s.db.QueryContext(ctx, `
+			SELECT s.id, s.name, sf.rel_path, d.dep_type
+			FROM dependencies d
+			JOIN ast_nodes s ON d.src_node_id = s.id
+			JOIN source_files sf ON s.file_id = sf.id
+			WHERE d.tgt_node_id = ?`, curr.id)
+		if err != nil {
+			return nil, err
+		}
+
+		for rowsC.Next() {
+			var id int64
+			var name, path, depType string
+			if err := rowsC.Scan(&id, &name, &path, &depType); err == nil {
+				if !visited[id] {
+					visited[id] = true
+					edges = append(edges, dna.GraphCompactEdge{
+						Symbol:   name,
+						FilePath: path,
+						DepType:  depType,
+						Level:    nextLevel,
+					})
+					bfq = append(bfq, levelItem{id: id, depth: nextLevel})
+				}
+			}
+		}
+		rowsC.Close()
+	}
+
+	return edges, nil
 }
 
 // GetImpactRadius transitively traces caller dependencies up to N levels.

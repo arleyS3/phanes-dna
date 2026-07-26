@@ -343,6 +343,216 @@ func TestBuildSemanticGraph_IdempotentRebuild(t *testing.T) {
 	}
 }
 
+func TestGetCallersCompact_MatchFlatCountAndPopulateDepType(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	ctx := context.Background()
+
+	// Use unique name with multiple callers: OrderRepository is called by
+	// OrderService (injects), OrderReport (persists) and Second (uses).
+	flat, err := st.GetCallers(ctx, "OrderRepository")
+	if err != nil {
+		t.Fatalf("GetCallers: %v", err)
+	}
+
+	compact, err := st.GetCallersCompact(ctx, "OrderRepository")
+	if err != nil {
+		t.Fatalf("GetCallersCompact: %v", err)
+	}
+
+	if len(compact) != len(flat) {
+		t.Fatalf("compact returned %d edges, flat returned %d: flat=%v compact=%+v", len(compact), len(flat), flat, compact)
+	}
+
+	for _, e := range compact {
+		if e.Symbol == "" {
+			t.Error("GetCallersCompact returned edge with empty Symbol")
+		}
+		if e.FilePath == "" {
+			t.Error("GetCallersCompact returned edge with empty FilePath")
+		}
+		if e.DepType == "" {
+			t.Errorf("GetCallersCompact edge %+v has empty DepType", e)
+		}
+		if e.Level != 0 {
+			t.Errorf("GetCallersCompact direct edge %+v has Level=%d, want 0", e, e.Level)
+		}
+	}
+
+	// Verify we can identify known edges by dep_type.
+	hasInjects := false
+	hasPersists := false
+	for _, e := range compact {
+		if e.DepType == "injects" {
+			hasInjects = true
+		}
+		if e.DepType == "persists" {
+			hasPersists = true
+		}
+	}
+	if !hasInjects || !hasPersists {
+		t.Errorf("expected injects and persists among callers of OrderRepository, got %+v", compact)
+	}
+
+	_ = projID
+}
+
+func TestGetCallersCompact_OrderServiceHasControllerCaller(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	_ = projID
+
+	compact, err := st.GetCallersCompact(context.Background(), "OrderService")
+	if err != nil {
+		t.Fatalf("GetCallersCompact: %v", err)
+	}
+	if len(compact) == 0 {
+		t.Fatal("expected at least one caller for OrderService")
+	}
+
+	found := false
+	for _, e := range compact {
+		if e.Symbol == "OrderController" && e.DepType == "injects" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("expected OrderController as injects caller of OrderService, got %+v", compact)
+	}
+}
+
+func TestGetCallersCompact_UnknownSymbolReturnsEmpty(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	_ = projID
+
+	compact, err := st.GetCallersCompact(context.Background(), "NonExistentSymbolXYZ")
+	if err != nil {
+		t.Fatalf("GetCallersCompact: %v", err)
+	}
+	if len(compact) != 0 {
+		t.Errorf("expected empty result for unknown symbol, got %+v", compact)
+	}
+}
+
+func TestGetCalleesCompact_MatchFlatCountAndPopulateDepType(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	ctx := context.Background()
+
+	// OrderService has 4 callees: OrderRepository (injects), BaseService (extends),
+	// Auditable (implements), Helper (uses).
+	flat, err := st.GetCallees(ctx, "OrderService")
+	if err != nil {
+		t.Fatalf("GetCallees: %v", err)
+	}
+
+	compact, err := st.GetCalleesCompact(ctx, "OrderService")
+	if err != nil {
+		t.Fatalf("GetCalleesCompact: %v", err)
+	}
+
+	if len(compact) != len(flat) {
+		t.Fatalf("compact returned %d edges, flat returned %d: flat=%v compact=%+v", len(compact), len(flat), flat, compact)
+	}
+
+	for _, e := range compact {
+		if e.Symbol == "" {
+			t.Error("GetCalleesCompact returned edge with empty Symbol")
+		}
+		if e.FilePath == "" {
+			t.Error("GetCalleesCompact returned edge with empty FilePath")
+		}
+		if e.DepType == "" {
+			t.Errorf("GetCalleesCompact edge %+v has empty DepType", e)
+		}
+		if e.Level != 0 {
+			t.Errorf("GetCalleesCompact direct edge %+v has Level=%d, want 0", e, e.Level)
+		}
+	}
+
+	_ = projID
+}
+
+func TestGetCalleesCompact_UnknownSymbolReturnsEmpty(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	_ = projID
+
+	compact, err := st.GetCalleesCompact(context.Background(), "DoesNotExist")
+	if err != nil {
+		t.Fatalf("GetCalleesCompact: %v", err)
+	}
+	if len(compact) != 0 {
+		t.Errorf("expected empty result, got %+v", compact)
+	}
+}
+
+func TestGetImpactRadiusCompact_MatchFlatCountAndHasLevels(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	ctx := context.Background()
+
+	// OrderRepository has 3 direct callers (Level 1) and 1 transitive caller (Level 2).
+	flat, err := st.GetImpactRadius(ctx, "OrderRepository", 2)
+	if err != nil {
+		t.Fatalf("GetImpactRadius: %v", err)
+	}
+
+	compact, err := st.GetImpactRadiusCompact(ctx, "OrderRepository", 2)
+	if err != nil {
+		t.Fatalf("GetImpactRadiusCompact: %v", err)
+	}
+
+	if len(compact) != len(flat) {
+		t.Fatalf("compact returned %d edges, flat returned %d: flat=%v compact=%+v", len(compact), len(flat), flat, compact)
+	}
+
+	for _, e := range compact {
+		if e.Symbol == "" {
+			t.Error("GetImpactRadiusCompact returned edge with empty Symbol")
+		}
+		if e.FilePath == "" {
+			t.Error("GetImpactRadiusCompact returned edge with empty FilePath")
+		}
+		if e.DepType == "" {
+			t.Errorf("edge %+v has empty DepType", e)
+		}
+		// Level must be > 0 for transitive traversal
+		if e.Level < 1 {
+			t.Errorf("edge %+v has Level=%d, want >= 1", e, e.Level)
+		}
+	}
+
+	// Verify we have both Level 1 and Level 2 edges.
+	hasL1 := false
+	hasL2 := false
+	for _, e := range compact {
+		if e.Level == 1 {
+			hasL1 = true
+		}
+		if e.Level == 2 {
+			hasL2 = true
+		}
+	}
+	if !hasL1 {
+		t.Error("expected Level 1 edges, got none")
+	}
+	if !hasL2 {
+		t.Error("expected Level 2 edges, got none")
+	}
+
+	_ = projID
+}
+
+func TestGetImpactRadiusCompact_UnknownSymbolReturnsEmpty(t *testing.T) {
+	st, projID, _ := buildFixtureGraph(t)
+	_ = projID
+
+	compact, err := st.GetImpactRadiusCompact(context.Background(), "GhostSymbol", 2)
+	if err != nil {
+		t.Fatalf("GetImpactRadiusCompact: %v", err)
+	}
+	if len(compact) != 0 {
+		t.Errorf("expected empty result, got %+v", compact)
+	}
+}
+
 func TestBuildSemanticGraph_ConfidenceColumnDefaultsForLegacyRows(t *testing.T) {
 	st, err := store.NewStore(":memory:")
 	if err != nil {
@@ -371,3 +581,4 @@ func TestBuildSemanticGraph_ConfidenceColumnDefaultsForLegacyRows(t *testing.T) 
 		t.Errorf("legacy row confidence = %v, want 1.0 default", confidence)
 	}
 }
+
