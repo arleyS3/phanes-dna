@@ -79,8 +79,14 @@ func ServeStdioWithOptions(st *store.Store, projectID int64, options ServerOptio
 	s.AddTool(toolDNA, instrument("get_project_dna", handlers.HandleGetProjectDNA))
 	toolReview := mcp.NewTool("review_architecture", mcp.WithDescription("Inspect project layer dependencies and report architecture violations"), mcp.WithString("conversation_id", mcp.Description("Optional conversation thread ID")))
 	s.AddTool(toolReview, instrument("review_architecture", handlers.HandleReviewArchitecture))
-	toolSetupRules := mcp.NewTool("setup_project_rules", mcp.WithDescription("Write or update PHANES_RULES.md in the project root containing architectural dependencies and sync rules dynamically in SQLite"), mcp.WithString("rules_markdown", mcp.Required(), mcp.Description("Markdown content conforming to the PHANES_RULES.md structure")))
+	toolSetupRules := mcp.NewTool("setup_project_rules",
+		mcp.WithDescription("Write or update PHANES_RULES.md — provide either rules_markdown (string) or choices (JSON string with architecture, language, commits)"),
+		mcp.WithString("rules_markdown", mcp.Description("Markdown content conforming to the PHANES_RULES.md structure")),
+		mcp.WithString("choices", mcp.Description(`JSON string: {"architecture":"backend-default|clean-hexagonal|free","language":"en|es|free","commits":"conventional|gitmoji|free"}`)))
 	s.AddTool(toolSetupRules, instrument("setup_project_rules", handlers.HandleSetupProjectRules))
+	toolOnboard := mcp.NewTool("onboard_rules",
+		mcp.WithDescription("Detect project state and return structured setup options (architecture presets, language, commits, code health defaults) for the AI agent to walk the user through"))
+	s.AddTool(toolOnboard, instrument("onboard_rules", handlers.HandleOnboardRules))
 	toolCallers := mcp.NewTool("get_callers",
 		mcp.WithDescription("Find what functions or methods call or use a specific symbol"),
 		mcp.WithString("symbol", mcp.Required(), mcp.Description("The symbol name to find callers for")),

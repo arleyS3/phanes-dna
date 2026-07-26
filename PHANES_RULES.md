@@ -14,3 +14,10 @@
 
 ## 3. Git Conventions (LLM Evaluated)
 - Commit messages must follow Conventional Commits specification.
+
+## 4. Code Health Thresholds
+<!-- Configurable limits for code smell detection (long functions, God Objects, deep nesting, excessive params). -->
+- `max_function_lines`: 50
+- `max_functions_per_file`: 20
+- `max_nesting_depth`: 4
+- `max_params_per_function`: 5

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -259,35 +260,55 @@ func (h *DNAHandlers) HandleReviewArchitecture(ctx context.Context, request mcp.
 
 func (h *DNAHandlers) HandleSetupProjectRules(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.Params.Arguments
-	var rulesMd string
-	if args != nil {
-		rulesMd, _ = args["rules_markdown"].(string)
-	}
-	if rulesMd == "" {
-		return mcp.NewToolResultError("missing required string parameter: rules_markdown"), nil
+	if args == nil {
+		return mcp.NewToolResultError("missing required parameters: provide rules_markdown or choices"), nil
 	}
 
-	// 1. Get project root path
-	projects, err := h.Store.ListProjects(ctx)
-	if err != nil || len(projects) == 0 {
-		return mcp.NewToolResultError("no active project found in store to configure"), nil
-	}
-	proj := projects[0]
+	rulesMd, hasMarkdown := args["rules_markdown"].(string)
+	choicesRaw, hasChoices := args["choices"].(string)
 
-	// 2. Write rules_markdown content to PHANES_RULES.md in project root
-	mdPath := filepath.Join(proj.RootPath, "PHANES_RULES.md")
-	err = os.WriteFile(mdPath, []byte(rulesMd), 0644)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("failed to write PHANES_RULES.md: %v", err)), nil
+	// Mode 1: direct markdown (original behaviour)
+	if hasMarkdown && rulesMd != "" {
+		projects, err := h.Store.ListProjects(ctx)
+		if err != nil || len(projects) == 0 {
+			return mcp.NewToolResultError("no active project found in store to configure"), nil
+		}
+		proj := projects[0]
+		mdPath := filepath.Join(proj.RootPath, "PHANES_RULES.md")
+		if err := os.WriteFile(mdPath, []byte(rulesMd), 0644); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to write PHANES_RULES.md: %v", err)), nil
+		}
+		if err := h.Store.SyncRulesFromMarkdown(ctx, mdPath); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("rules written to disk but SQLite sync failed: %v", err)), nil
+		}
+		return mcp.NewToolResultText(fmt.Sprintf("✅ PHANES_RULES.md successfully created/updated at %s and synchronized in database.", mdPath)), nil
 	}
 
-	// 3. Sync rules locally in SQLite
-	err = h.Store.SyncRulesFromMarkdown(ctx, mdPath)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("rules written to disk but SQLite sync failed: %v", err)), nil
+	// Mode 2: structured choices (JSON)
+	if hasChoices && choicesRaw != "" {
+		var choices setupChoices
+		if err := json.Unmarshal([]byte(choicesRaw), &choices); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("invalid choices JSON: %v", err)), nil
+		}
+		validArch := choices.Architecture == "backend-default" || choices.Architecture == "clean-hexagonal" || choices.Architecture == "free"
+		validLang := choices.Language == "en" || choices.Language == "es" || choices.Language == "free"
+		validCommit := choices.Commits == "conventional" || choices.Commits == "gitmoji" || choices.Commits == "free"
+		if !validArch || !validLang || !validCommit {
+			return mcp.NewToolResultError("invalid choices values: architecture must be one of [backend-default, clean-hexagonal, free]; language one of [en, es, free]; commits one of [conventional, gitmoji, free]"), nil
+		}
+
+		projects, err := h.Store.ListProjects(ctx)
+		if err != nil || len(projects) == 0 {
+			return mcp.NewToolResultError("no active project found in store to configure"), nil
+		}
+		result, err := h.handleSetupFromChoices(ctx, &choices, projects[0].RootPath)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
 	}
 
-	return mcp.NewToolResultText(fmt.Sprintf("✅ PHANES_RULES.md successfully created/updated at %s and synchronized in database.", mdPath)), nil
+	return mcp.NewToolResultError("provide either rules_markdown (string) or choices (JSON string)"), nil
 }
 
 func (h *DNAHandlers) HandleGetCallers(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {

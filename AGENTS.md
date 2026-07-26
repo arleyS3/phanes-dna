@@ -65,6 +65,28 @@ When `phanes-dna serve` is active, the following tools are available via stdio:
 
 ---
 
+---
+
+## 🤖 Rule Onboarding Protocol (AI Agent Instructions)
+
+Cuando te conectés a un proyecto NUEVO (sin `PHANES_RULES.md`):
+
+1. **Antes de modificar cualquier código**, llamá `onboard_rules()` para ver el estado de configuración del proyecto.
+2. Si devuelve `status: "needs_setup"`:
+   a. Presentale al usuario las opciones detectadas: framework, arquitectura, idioma de comentarios, convención de commits.
+   b. Preguntale qué quiere usar. Hacé preguntas concretas: "¿Arquitectura backend por capas o hexagonal? ¿Comentarios en inglés o español? ¿Conventional Commits?"
+   c. Con las respuestas, llamá `setup_project_rules(choices: {...})` con el JSON estructurado.
+   d. Guardá en memoria (Engram) que el proyecto ya tiene reglas configuradas para no repetir la pregunta en futuras sesiones.
+3. Si devuelve `status: "already_configured"`:
+   a. Seguí las reglas al pie de la letra.
+   b. Antes de proponer cambios, corré `review_architecture()` para verificar que el código existente no tenga violaciones.
+   c. Si hay violaciones, priorizá corregirlas antes de agregar nueva funcionalidad.
+   d. El `review --ci` corre en CI y falla si hay violaciones — no podés mergear hasta que estén resueltas.
+
+> Este protocolo asegura que ningún proyecto se modifique sin reglas claras, y que cuando las reglas existen, se cumplan.
+
+---
+
 ## 🧪 Verification & Development Commands
 
 Always run full test verification before proposing changes:
