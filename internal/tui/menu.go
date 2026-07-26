@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"math"
+	"strings"
 	"time"
 
 	"github.com/arleyS3/phanes-dna/internal/dna"
@@ -46,41 +48,114 @@ func Typewrite(text string, delay time.Duration) {
 
 func printDnaBanner(title string) {
 	cyan := "\033[36m"
-	magenta := "\033[35m"
 	gray := "\033[90m"
 	bold := "\033[1m"
 	reset := "\033[0m"
 
-	banner := []string{
-		"",
-		"         " + cyan + "●" + gray + "─────────" + magenta + "●" + reset + "    " + bold + cyan + title + reset,
-		"          " + cyan + "\\" + gray + "       " + magenta + "/" + reset,
-		"           " + cyan + "\\" + gray + "     " + magenta + "/" + reset + "     " + bold + "Resident Software Architect Platform" + reset,
-		"            " + cyan + "\\" + gray + "   " + magenta + "/" + reset + "      " + gray + "Discovers, indexes & compresses AST rules" + reset,
-		"             " + cyan + "●" + magenta + "●" + reset,
-		"            " + magenta + "/" + gray + "   " + cyan + "\\" + reset,
-		"           " + magenta + "/" + gray + "     " + cyan + "\\" + reset + "     " + bold + "Built for AI coding assistants" + reset,
-		"          " + magenta + "/" + gray + "       " + cyan + "\\" + reset + "   " + gray + "Zero-dependency AST semantic checker" + reset,
-		"         " + magenta + "●" + gray + "─────────" + cyan + "●" + reset,
-		"         " + magenta + "│" + gray + "         " + cyan + "│" + reset + "    " + bold + "Core strategy:" + reset,
-		"         " + magenta + "●" + gray + "─────────" + cyan + "●" + reset + "      " + gray + "• Layer & code health auditing" + reset,
-		"          " + magenta + "\\" + gray + "       " + cyan + "/" + reset + "      " + gray + "• Context budget & Caveman reduction" + reset,
-		"           " + magenta + "\\" + gray + "     " + cyan + "/" + reset + "      " + gray + "• Stdio MCP server & Git hooks" + reset,
-		"            " + magenta + "\\" + gray + "   " + cyan + "/" + reset,
-		"             " + magenta + "●" + cyan + "●" + reset,
-		"            " + cyan + "/" + gray + "   " + magenta + "\\" + reset,
-		"           " + cyan + "/" + gray + "     " + magenta + "\\" + reset,
-		"          " + cyan + "/" + gray + "       " + magenta + "\\" + reset,
-		"         " + cyan + "●" + gray + "─────────" + magenta + "●" + reset,
-		"",
-		gray + "========================================================================" + reset,
-		"",
+	// Define right side content
+	rightSide := map[int]string{
+		1:  bold + cyan + title + reset + " -- " + bold + "Resident Software Architect" + reset,
+		2:  gray + "==========================================================" + reset,
+		4:  bold + "Resident Software Architect Platform" + reset,
+		5:  gray + "Discovers, indexes & compresses AST rules" + reset,
+		7:  bold + "Built for AI coding assistants" + reset,
+		8:  gray + "Zero-dependency AST semantic checker" + reset,
+		10: bold + "Core strategy:" + reset,
+		11: gray + "  • Layer & code health auditing" + reset,
+		12: gray + "  • Context budget & Caveman reduction" + reset,
+		13: gray + "  • Stdio MCP server & Git hooks" + reset,
+		15: gray + "==========================================================" + reset,
 	}
 
-	for _, line := range banner {
-		fmt.Println(line)
+	rows := 18
+	width := 28
+	amplitude := 6.0
+	center := 10.0
+
+	for y := 0; y < rows; y++ {
+		theta := float64(y) * 0.48
+		x1 := int(math.Round(center + amplitude*math.Sin(theta)))
+		x2 := int(math.Round(center - amplitude*math.Sin(theta)))
+
+		z1 := math.Cos(theta)
+		z2 := -math.Cos(theta)
+
+		// Strand 1 (Cyan to Blue)
+		r1, g1, b1 := 0, 140, 180
+		if z1 >= 0 {
+			g1 = 140 + int(115*z1)
+			b1 = 180 + int(75*z1)
+		} else {
+			g1 = 140 + int(70*z1)
+			b1 = 180 + int(70*z1)
+		}
+
+		// Strand 2 (Magenta to Red)
+		r2, g2, b2 := 160, 0, 130
+		if z2 >= 0 {
+			r2 = 160 + int(95*z2)
+			b2 = 130 + int(125*z2)
+		} else {
+			r2 = 160 + int(80*z2)
+			b2 = 130 + int(80*z2)
+		}
+
+		lineRunes := make([]string, width)
+		for i := range lineRunes {
+			lineRunes[i] = " "
+		}
+
+		// Draw Bridge
+		minX, maxX := x1, x2
+		if x1 > x2 {
+			minX, maxX = x2, x1
+		}
+		for i := minX + 1; i < maxX; i++ {
+			if i >= 0 && i < width {
+				lineRunes[i] = gray + "─" + reset
+			}
+		}
+
+		// Shading style based on depth
+		char1 := "█"
+		if z1 < -0.4 {
+			char1 = "▒"
+		} else if z1 < 0.2 {
+			char1 = "▓"
+		}
+
+		char2 := "█"
+		if z2 < -0.4 {
+			char2 = "▒"
+		} else if z2 < 0.2 {
+			char2 = "▓"
+		}
+
+		ansiColor1 := fmt.Sprintf("\033[38;2;%d;%d;%dm", r1, g1, b1)
+		ansiColor2 := fmt.Sprintf("\033[38;2;%d;%d;%dm", r2, g2, b2)
+
+		if x1 == x2 {
+			if z1 >= z2 {
+				lineRunes[x1] = ansiColor1 + char1 + reset
+			} else {
+				lineRunes[x2] = ansiColor2 + char2 + reset
+			}
+		} else {
+			if x1 >= 0 && x1 < width {
+				lineRunes[x1] = ansiColor1 + char1 + reset
+			}
+			if x2 >= 0 && x2 < width {
+				lineRunes[x2] = ansiColor2 + char2 + reset
+			}
+		}
+
+		// Combine left DNA strand with right side content
+		leftStrand := strings.Join(lineRunes, "")
+		rightText := rightSide[y]
+		fmt.Println("    " + leftStrand + "    " + rightText)
 		time.Sleep(20 * time.Millisecond) // smooth line-by-line grow animation
 	}
+	fmt.Println()
 }
 
 // RunInteractiveMenu presents an interactive CLI interface with arrow navigation using Huh.
