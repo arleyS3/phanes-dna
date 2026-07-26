@@ -44,6 +44,45 @@ func Typewrite(text string, delay time.Duration) {
 	fmt.Println()
 }
 
+func printDnaBanner(title string) {
+	cyan := "\033[36m"
+	magenta := "\033[35m"
+	gray := "\033[90m"
+	bold := "\033[1m"
+	reset := "\033[0m"
+
+	banner := []string{
+		"",
+		"         " + cyan + "●" + gray + "─────────" + magenta + "●" + reset + "    " + bold + cyan + title + reset,
+		"          " + cyan + "\\" + gray + "       " + magenta + "/" + reset,
+		"           " + cyan + "\\" + gray + "     " + magenta + "/" + reset + "     " + bold + "Resident Software Architect Platform" + reset,
+		"            " + cyan + "\\" + gray + "   " + magenta + "/" + reset + "      " + gray + "Discovers, indexes & compresses AST rules" + reset,
+		"             " + cyan + "●" + magenta + "●" + reset,
+		"            " + magenta + "/" + gray + "   " + cyan + "\\" + reset,
+		"           " + magenta + "/" + gray + "     " + cyan + "\\" + reset + "     " + bold + "Built for AI coding assistants" + reset,
+		"          " + magenta + "/" + gray + "       " + cyan + "\\" + reset + "   " + gray + "Zero-dependency AST semantic checker" + reset,
+		"         " + magenta + "●" + gray + "─────────" + cyan + "●" + reset,
+		"         " + magenta + "│" + gray + "         " + cyan + "│" + reset + "    " + bold + "Core strategy:" + reset,
+		"         " + magenta + "●" + gray + "─────────" + cyan + "●" + reset + "      " + gray + "• Layer & code health auditing" + reset,
+		"          " + magenta + "\\" + gray + "       " + cyan + "/" + reset + "      " + gray + "• Context budget & Caveman reduction" + reset,
+		"           " + magenta + "\\" + gray + "     " + cyan + "/" + reset + "      " + gray + "• Stdio MCP server & Git hooks" + reset,
+		"            " + magenta + "\\" + gray + "   " + cyan + "/" + reset,
+		"             " + magenta + "●" + cyan + "●" + reset,
+		"            " + cyan + "/" + gray + "   " + magenta + "\\" + reset,
+		"           " + cyan + "/" + gray + "     " + magenta + "\\" + reset,
+		"          " + cyan + "/" + gray + "       " + magenta + "\\" + reset,
+		"         " + cyan + "●" + gray + "─────────" + magenta + "●" + reset,
+		"",
+		gray + "========================================================================" + reset,
+		"",
+	}
+
+	for _, line := range banner {
+		fmt.Println(line)
+		time.Sleep(20 * time.Millisecond) // smooth line-by-line grow animation
+	}
+}
+
 // RunInteractiveMenu presents an interactive CLI interface with arrow navigation using Huh.
 func RunInteractiveMenu() string {
 	var choice string
@@ -51,10 +90,7 @@ func RunInteractiveMenu() string {
 	lang := dna.DetectLanguage()
 	t := menuTranslations[lang]
 
-	fmt.Print("\n\033[1m\033[36m") // Bold Cyan
-	Typewrite(t["title"], 10*time.Millisecond)
-	fmt.Print("\033[0m")
-	fmt.Println("\033[90m======================================================================\033[0m")
+	printDnaBanner(t["title"])
 
 	form := huh.NewForm(
 		huh.NewGroup(
