@@ -514,3 +514,220 @@ func (s *Store) persistEdges(ctx context.Context, projectID int64, keys []edgeKe
 	}
 	return nil
 }
+
+// layerOrdinal maps a source_files.layer string to a 0..5 ordinal for the
+// structural fingerprint. This follows the design decision to use ordinal
+// encoding rather than one-hot to avoid coupling the encoding to project config.
+func layerOrdinal(layer string) int {
+	switch {
+	case strings.Contains(layer, "domain"):
+		return 0
+	case strings.Contains(layer, "service"), strings.Contains(layer, "application"),
+		strings.Contains(layer, "use_case"), strings.Contains(layer, "usecase"):
+		return 1
+	case strings.Contains(layer, "repository"), strings.Contains(layer, "infrastructure"),
+		strings.Contains(layer, "persistence"), strings.Contains(layer, "dal"),
+		strings.Contains(layer, "data"):
+		return 2
+	case strings.Contains(layer, "controller"), strings.Contains(layer, "presentation"),
+		strings.Contains(layer, "web"), strings.Contains(layer, "ui"):
+		return 3
+	case strings.Contains(layer, "common"), strings.Contains(layer, "shared"),
+		strings.Contains(layer, "config"), strings.Contains(layer, "util"):
+		return 4
+	default:
+		return 5
+	}
+}
+
+// structuralNode collects the data needed to compute a 64-dim fingerprint.
+type structuralNode struct {
+	id          int64
+	nodeType    string
+	layer       string
+	inDegree    int
+	outDegree   int
+	annotations []string // annotation names without @ prefix
+	childCount  int
+	paramCount  int
+	returnCount int
+}
+
+// computeFingerprint produces a deterministic 64-dim float32 vector for a node.
+//
+// Layout (from design):
+//
+//	[0]    in_degree / max_degree
+//	[1]    out_degree / max_degree
+//	[2]    layer ordinal (0..5 / 5)
+//	[3..7]   node type one-hot [class, interface, enum, struct_or_interface, function]
+//	[8..11]  annotation flags [isService, isRepository, isController, isEntity]
+//	[12..14] complexity [param_count/10, return_count/5, member_count/20]
+//	[15..63] zero-padded
+func computeFingerprint(n *structuralNode, maxIn, maxOut float64) []float32 {
+	fp := make([]float32, 64)
+
+	// [0-1] degree
+	if maxIn > 0 {
+		fp[0] = float32(float64(n.inDegree) / maxIn)
+	}
+	if maxOut > 0 {
+		fp[1] = float32(float64(n.outDegree) / maxOut)
+	}
+
+	// [2] layer ordinal
+	fp[2] = float32(layerOrdinal(n.layer)) / 5.0
+
+	// [3-7] node type one-hot
+	switch n.nodeType {
+	case "class":
+		fp[3] = 1
+	case "interface":
+		fp[4] = 1
+	case "enum", "record":
+		fp[5] = 1
+	case "struct_or_interface":
+		fp[6] = 1
+	case "function":
+		fp[7] = 1
+	}
+
+	// [8-11] annotation flags — match against known Spring/CDI annotations
+	for _, ann := range n.annotations {
+		switch ann {
+		case "Service", "Component", "Configuration":
+			fp[8] = 1 // isService
+		case "Repository":
+			fp[9] = 1 // isRepository
+		case "Controller", "RestController":
+			fp[10] = 1 // isController
+		case "Entity", "Document", "Table":
+			fp[11] = 1 // isEntity
+		}
+	}
+
+	// [12-14] complexity metrics
+	fp[12] = float32(float64(n.paramCount) / 10.0)
+	fp[13] = float32(float64(n.returnCount) / 5.0)
+	fp[14] = float32(float64(n.childCount) / 20.0)
+
+	return fp
+}
+
+// structuralRow holds the raw query data for one AST node so we can collect
+// all rows before opening a write transaction.
+type structuralRow struct {
+	id       int64
+	nodeType string
+	name     string
+	annJSON  string
+	layer    string
+	inDeg    int
+	outDeg   int
+}
+
+// BuildStructuralEmbeddings computes a deterministic 64-dim float32 fingerprint
+// for every AST node in the project and stores it in node_embeddings.
+//
+// Each run is idempotent: existing rows are replaced (INSERT OR REPLACE).
+func (s *Store) BuildStructuralEmbeddings(ctx context.Context, projectID int64) error {
+	// 1. Compute global max in/out degree for normalisation.
+	var maxIn, maxOut float64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE((SELECT MAX(cnt) FROM (SELECT COUNT(*) AS cnt FROM dependencies GROUP BY tgt_node_id)), 0),
+			COALESCE((SELECT MAX(cnt) FROM (SELECT COUNT(*) AS cnt FROM dependencies GROUP BY src_node_id)), 0)
+	`).Scan(&maxIn, &maxOut)
+	if err != nil {
+		return fmt.Errorf("max degrees: %w", err)
+	}
+
+	// 2. Collect all AST node data into memory first, then close the result set
+	//    before opening a write transaction. This prevents Go's connection pool
+	//    from opening a new :memory: connection (each connection has its own
+	//    private in-memory database).
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT n.id, n.node_type, n.name, n.annotations_json, sf.layer,
+			COALESCE(ind.c, 0) AS in_degree,
+			COALESCE(outd.c, 0) AS out_degree
+		FROM ast_nodes n
+		JOIN source_files sf ON n.file_id = sf.id
+		LEFT JOIN (SELECT tgt_node_id, COUNT(*) AS c FROM dependencies GROUP BY tgt_node_id) ind
+			ON ind.tgt_node_id = n.id
+		LEFT JOIN (SELECT src_node_id, COUNT(*) AS c FROM dependencies GROUP BY src_node_id) outd
+			ON outd.src_node_id = n.id
+		WHERE sf.project_id = ?
+		ORDER BY n.id`, projectID)
+	if err != nil {
+		return fmt.Errorf("query nodes: %w", err)
+	}
+
+	var collected []structuralRow
+	for rows.Next() {
+		var sr structuralRow
+		if err := rows.Scan(&sr.id, &sr.nodeType, &sr.name, &sr.annJSON, &sr.layer, &sr.inDeg, &sr.outDeg); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan node: %w", err)
+		}
+		collected = append(collected, sr)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("rows error: %w", err)
+	}
+	rows.Close()
+
+	// 3. Open a write transaction and upsert embeddings.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT OR REPLACE INTO node_embeddings(node_id, embedding) VALUES(?, ?)`)
+	if err != nil {
+		return fmt.Errorf("prepare upsert: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, sr := range collected {
+		// Parse children from annotations_json to extract annotations and complexity.
+		var children []dna.ASTNode
+		if sr.annJSON != "" && sr.annJSON != "null" {
+			_ = json.Unmarshal([]byte(sr.annJSON), &children)
+		}
+
+		sn := &structuralNode{
+			id:        sr.id,
+			nodeType:  sr.nodeType,
+			layer:     sr.layer,
+			inDegree:  sr.inDeg,
+			outDegree: sr.outDeg,
+		}
+		for _, c := range children {
+			if c.Type == dna.ChildAnnotation {
+				sn.annotations = append(sn.annotations, c.Name)
+			}
+			if c.Type == dna.ChildParam {
+				sn.paramCount++
+			}
+			if c.Type == dna.ChildReturns {
+				sn.returnCount++
+			}
+		}
+		sn.childCount = len(children)
+
+		fp := computeFingerprint(sn, maxIn, maxOut)
+		blob := floatsToBytes(fp)
+
+		if _, err := stmt.ExecContext(ctx, sr.id, blob); err != nil {
+			return fmt.Errorf("upsert embedding for node %d: %w", sr.id, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit embeddings: %w", err)
+	}
+	return nil
+}
