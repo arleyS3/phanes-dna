@@ -132,7 +132,8 @@ phanes-dna
 | `phanes-dna analyze [ruta]` | Escanea e indexa archivos en la base SQLite local y construye el grafo semántico |
 | `phanes-dna serve` | Inicia el servidor MCP stdio para agentes de IA (incluye file watcher) |
 | `phanes-dna watch [ruta]` | Inicia el watcher de archivos con pre-calentamiento predictivo de contexto |
-| `phanes-dna review [--strict] [--ci]` | Evalúa cumplimiento arquitectónico, reglas de capa, naming conventions y code health |
+| `phanes-dna review [--strict] [--ci] [--dry-run]` | Evalúa el cumplimiento arquitectónico; `--dry-run` informa hallazgos sin una salida bloqueante |
+| `phanes-dna test-rules [ruta]` | Ejecuta fixtures YAML aislados de reglas arquitectónicas (por defecto: `.phanes/rules_test.yaml`) |
 | `phanes-dna graph` | Genera diagrama Mermaid de arquitectura en `PHANES_ARCHITECTURE.md` |
 | `phanes-dna setup [agente]` | Autoconfigura MCP para asistentes de IA |
 | `phanes-dna setup-rules` | Cuestionario interactivo para generar `PHANES_RULES.md` |
@@ -198,6 +199,44 @@ Agregá esto a la configuración MCP de tu agente:
 | `PHANES_WATCHER_MODE` | `fsnotify` (auto-detecta watchman) | Modo del file watcher: `fsnotify`, `watchman` o `git` |
 
 ---
+
+## Configuración, Observabilidad y Fixtures de Reglas
+
+Creá `.phanes/config.yaml` en la raíz del proyecto para configurar el análisis y MCP. Las variables de entorno tienen prioridad sobre el archivo para conservar compatibilidad en despliegues.
+
+```yaml
+analysis:
+  exclude_patterns: ["*_test.go", "vendor/"]
+  parallel_workers: 4
+rules:
+  strict_mode: true
+  custom_rules_path: "./custom-rules/" # Archivos Markdown; los posteriores pisan reglas base
+  language: es                           # en, es, de
+  technical_terms: ["MCP", "OpenTelemetry", "Prometheus"]
+mcp:
+  rate_limit: 100/min
+  timeout: 30s
+context:
+  budget: 800
+storage:
+  database_path: phanes.db
+observability:
+  listen_addr: "127.0.0.1:9464" # se deshabilita si se omite
+```
+
+Con `observability.listen_addr`, `serve` expone `GET /healthz` para balanceadores y `GET /metrics` en formato Prometheus. Cada herramienta MCP genera spans OpenTelemetry mediante el provider global del proceso; conectá el exporter/provider preferido en el host cuando se requiera exportar trazas.
+
+Los fixtures ejecutan la auditoría de imports de producción en SQLite aislado:
+
+```yaml
+# .phanes/rules_test.yaml
+- name: "Repository should not depend on UI"
+  code: |
+    class Repo { void save() { new UI().alert(); } }
+  should_fail: true
+```
+
+Usá `source_layer`, `target_layer` y `target_symbol` cuando el nombre del caso no permita inferirlos. Ejecutá los fixtures con `phanes-dna test-rules`.
 
 ## Arquitectura
 

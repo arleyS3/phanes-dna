@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"hash/fnv"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,10 +15,14 @@ import (
 	"time"
 
 	"github.com/arleyS3/phanes-dna/internal/analyzer"
+	"github.com/arleyS3/phanes-dna/internal/config"
 	"github.com/arleyS3/phanes-dna/internal/dna"
 	"github.com/arleyS3/phanes-dna/internal/doctor"
 	"github.com/arleyS3/phanes-dna/internal/githooks"
+	"github.com/arleyS3/phanes-dna/internal/indexer"
 	"github.com/arleyS3/phanes-dna/internal/mcp"
+	"github.com/arleyS3/phanes-dna/internal/observability"
+	"github.com/arleyS3/phanes-dna/internal/rulestest"
 	"github.com/arleyS3/phanes-dna/internal/setup"
 	"github.com/arleyS3/phanes-dna/internal/store"
 	"github.com/arleyS3/phanes-dna/internal/tui"
@@ -26,12 +31,18 @@ import (
 )
 
 func main() {
-	dbPath := os.Getenv("PHANES_DB_PATH")
-	if dbPath == "" {
-		dbPath = "phanes.db"
+	rootPath, err := filepath.Abs(".")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error resolving project root: %v\n", err)
+		os.Exit(1)
+	}
+	cfg, err := config.Load(rootPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
+		os.Exit(1)
 	}
 
-	st, err := store.NewStore(dbPath)
+	st, err := store.NewStore(cfg.Storage.DatabasePath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error opening store: %v\n", err)
 		os.Exit(1)
@@ -51,13 +62,15 @@ func main() {
 
 	switch command {
 	case "analyze":
-		runAnalyze(st)
+		runAnalyzeConfigured(st, cfg)
 	case "watch":
 		runWatch(st)
 	case "serve":
-		runServe(st)
+		runServe(st, cfg)
 	case "review":
-		runReview(st)
+		runReview(st, cfg)
+	case "test-rules":
+		runRuleTests()
 	case "graph":
 		runGraph(st)
 	case "setup":
@@ -189,6 +202,8 @@ func printUsage() {
 	fmt.Println("  phanes-dna analyze [path]    Analyze project and build the call graph")
 	fmt.Println("  phanes-dna watch [path]      Start recursive file watcher & predictive pre-warmer")
 	fmt.Println("  phanes-dna setup [agent]     Install MCP server configuration in AI Agent editors")
+	fmt.Println("  phanes-dna review [--strict] [--ci] [--dry-run]  Audit architecture without blocking in dry-run mode")
+	fmt.Println("  phanes-dna test-rules [path]  Run YAML architecture rule fixtures (default .phanes/rules_test.yaml)")
 	fmt.Println("  phanes-dna doctor            Execute environment health & ecosystem diagnostics")
 	fmt.Println("  phanes-dna create-checkpoint <name> Save current dependency graph checkpoint")
 	fmt.Println("  phanes-dna restore-checkpoint <name> Restore graph from a saved checkpoint")
@@ -329,20 +344,34 @@ func runAnalyze(st *store.Store) {
 	fmt.Printf("✅ Analysis complete. Indexed %d multi-stack source files into project ID %d.\n", filesCount, projID)
 }
 
-func runServe(st *store.Store) {
+func runServe(st *store.Store, cfg config.Config) {
 	ctx := context.Background()
+	var healthServer *http.Server
+	if cfg.Observability.ListenAddr != "" {
+		healthServer = &http.Server{
+			Addr: cfg.Observability.ListenAddr,
+			Handler: observability.NewHTTPHandler(observability.Default(), func(ctx context.Context) error {
+				return st.RawDB().PingContext(ctx)
+			}),
+		}
+		go func() {
+			if err := healthServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				fmt.Fprintf(os.Stderr, "Observability HTTP server stopped: %v\n", err)
+			}
+		}()
+		defer healthServer.Shutdown(context.Background())
+		fmt.Printf("📡 Health and Prometheus metrics available at %s/healthz and %s/metrics\n", cfg.Observability.ListenAddr, cfg.Observability.ListenAddr)
+	}
+
 	projects, err := st.ListProjects(ctx)
 	var projID int64 = 1
 	var projectPath string
 	if err == nil && len(projects) > 0 {
 		projID = projects[0].ID
 		projectPath = projects[0].RootPath
-	} else {
-		if absPath, errAbs := filepath.Abs("."); errAbs == nil {
-			projectPath = absPath
-		}
+	} else if absPath, errAbs := filepath.Abs("."); errAbs == nil {
+		projectPath = absPath
 	}
-
 	if projectPath != "" {
 		go func() {
 			w, err := watcher.NewWatcher(projectPath, func(path string) {
@@ -353,50 +382,57 @@ func runServe(st *store.Store) {
 			}
 		}()
 	}
-
-	if err := mcp.ServeStdio(st, projID); err != nil {
+	timeout, _ := cfg.TimeoutDuration()
+	limit, _ := cfg.RateLimitPerMinute()
+	if err := mcp.ServeStdioWithOptions(st, projID, mcp.ServerOptions{
+		Timeout: timeout, RateLimitPerMinute: limit, ContextBudget: cfg.Context.Budget,
+		Compression: dna.CompressionOptions{Language: cfg.Rules.Language, TechnicalTerms: cfg.Rules.TechnicalTerms}, Metrics: observability.Default(),
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "MCP server stopped: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func runReview(st *store.Store) {
+func runReview(st *store.Store, cfg config.Config) {
 	fs := flag.NewFlagSet("review", flag.ExitOnError)
-	strict := fs.Bool("strict", false, "Exit with non-zero code if architecture violations are found")
+	strict := fs.Bool("strict", cfg.Rules.StrictMode, "Exit with non-zero code if architecture violations are found")
 	ci := fs.Bool("ci", false, "Output GitHub Actions annotations format")
+	dryRun := fs.Bool("dry-run", false, "Report violations without returning a blocking exit code")
 	if len(os.Args) > 2 {
 		fs.Parse(os.Args[2:])
 	}
 
 	ctx := context.Background()
-	violations, err := st.GetViolations(ctx)
+	root, _ := filepath.Abs(".")
+	violations, err := st.GetViolationsWithRuleFiles(ctx, cfg.CustomRulesAbsolutePath(root))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to fetch violations: %v\n", err)
 		os.Exit(1)
 	}
-
+	if *dryRun {
+		fmt.Println("ℹ️  DRY-RUN: findings are displayed but this command will not block execution.")
+	}
 	if len(violations) == 0 {
 		fmt.Println("✅ No architecture violations found.")
 		return
 	}
-
+	observability.Default().ObserveViolations(violations)
+	compression := dna.CompressionOptions{Language: cfg.Rules.Language, TechnicalTerms: cfg.Rules.TechnicalTerms}
 	if *ci {
 		fmt.Printf("::group::Phanes DNA Review (%d violations)\n", len(violations))
-		for _, v := range violations {
-			compMsg := dna.Compress(v.Message, dna.Normal).Text
-			fmt.Printf("::error file=%s,title=%s::%s\n", v.Location, v.Rule, compMsg)
+		for _, violation := range violations {
+			message := dna.CompressWithOptions(violation.Message, dna.Normal, compression).Text
+			fmt.Printf("::error file=%s,title=%s::%s\n", violation.Location, violation.Rule, message)
 		}
 		fmt.Println("::endgroup::")
 	} else {
 		fmt.Printf("🚨 Found %d architecture violation(s):\n", len(violations))
-		for i, v := range violations {
-			compMsg := dna.Compress(v.Message, dna.Normal).Text
-			fmt.Printf(" [%d] %s: %s (%s)\n     Location: %s\n     Caveman Summary: %s\n",
-				i+1, v.Rule, v.Message, v.Severity, v.Location, compMsg)
+		for index, violation := range violations {
+			message := dna.CompressWithOptions(violation.Message, dna.Normal, compression).Text
+			fmt.Printf(" [%d] %s: %s (%s)\n     Location: %s\n     Caveman Summary: %s\n", index+1, violation.Rule, violation.Message, violation.Severity, violation.Location, message)
 		}
 	}
-
-	if *strict || *ci {
+	if !*dryRun && (*strict || *ci) {
 		os.Exit(1)
 	}
 }
@@ -733,4 +769,65 @@ func runHeatmap(st *store.Store) {
 	for _, e := range entries {
 		fmt.Printf("  %d changes: %s\n", e.count, e.edge)
 	}
+}
+
+func runAnalyzeConfigured(st *store.Store, cfg config.Config) {
+	targetDir := "."
+	if len(os.Args) > 2 {
+		targetDir = os.Args[2]
+	}
+	absPath, err := filepath.Abs(targetDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid path: %v\n", err)
+		os.Exit(1)
+	}
+	ctx := context.Background()
+	project, err := st.GetProjectByPath(ctx, absPath)
+	if err != nil || project == nil {
+		projectID, err := st.InsertProject(ctx, &dna.Project{Name: filepath.Base(absPath), RootPath: absPath, DetectedAt: time.Now()})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to register project: %v\n", err)
+			os.Exit(1)
+		}
+		project = &dna.Project{ID: projectID, RootPath: absPath, Name: filepath.Base(absPath)}
+	} else {
+		_ = st.UpdateProjectTimestamp(ctx, project.ID, time.Now())
+	}
+
+	fmt.Printf("🔍 Analyzing multi-stack project '%s' at %s with %d worker(s)...\n", project.Name, absPath, cfg.Analysis.ParallelWorkers)
+	started := time.Now()
+	result, err := indexer.Index(ctx, st, project.ID, absPath, indexer.Options{ExcludePatterns: cfg.Analysis.ExcludePatterns, ParallelWorkers: cfg.Analysis.ParallelWorkers})
+	observability.Default().ObserveIndexing(time.Since(started))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Analysis failed: %v\n", err)
+		os.Exit(1)
+	}
+	for _, parseErr := range result.ParseErrors {
+		fmt.Fprintf(os.Stderr, "  ⚠️ %v\n", parseErr)
+	}
+	fmt.Printf("✅ Analysis complete. Indexed %d source file(s), skipped %d unchanged file(s), in %s.\n", result.IndexedFiles, result.SkippedFiles, time.Since(started).Round(time.Millisecond))
+}
+
+func runRuleTests() {
+	path := filepath.Join(".phanes", "rules_test.yaml")
+	if len(os.Args) > 2 {
+		path = os.Args[2]
+	}
+	report, err := rulestest.RunFile(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Rule tests failed to run: %v\n", err)
+		os.Exit(1)
+	}
+	for _, outcome := range report.Outcomes {
+		status := "✅"
+		if !outcome.Passed {
+			status = "❌"
+		}
+		fmt.Printf("%s %s: expected failure=%t, detected=%t (%d violation(s))\n", status, outcome.Name, outcome.Expected, outcome.Detected, outcome.Violations)
+	}
+	if report.Failed() > 0 {
+		fmt.Fprintf(os.Stderr, "%d rule test(s) failed.\n", report.Failed())
+		os.Exit(1)
+	}
+	fmt.Printf("✅ %d rule test(s) passed.\n", len(report.Outcomes))
 }

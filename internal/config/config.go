@@ -56,10 +56,10 @@ type ObservabilityConfig struct {
 func Default() Config {
 	return Config{
 		Analysis: AnalysisConfig{ParallelWorkers: 1},
-		Rules: RulesConfig{Language: "en"},
-		MCP: MCPConfig{RateLimit: "100/min", Timeout: "30s"},
-		Context: ContextConfig{Budget: dna.DefaultContextBudget},
-		Storage: StorageConfig{DatabasePath: "phanes.db"},
+		Rules:    RulesConfig{Language: "en"},
+		MCP:      MCPConfig{RateLimit: "100/min", Timeout: "30s"},
+		Context:  ContextConfig{Budget: dna.DefaultContextBudget},
+		Storage:  StorageConfig{DatabasePath: "phanes.db"},
 	}
 }
 

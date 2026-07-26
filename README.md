@@ -132,7 +132,8 @@ phanes-dna
 | `phanes-dna analyze [path]` | Scan and index source files into local SQLite store, build semantic dependency graph |
 | `phanes-dna serve` | Launch stdio MCP server for AI coding agents (includes file watcher) |
 | `phanes-dna watch [path]` | Start recursive file watcher with predictive context pre-warmer |
-| `phanes-dna review [--strict] [--ci]` | Audit architecture compliance, layer rules, naming conventions, and code health |
+| `phanes-dna review [--strict] [--ci] [--dry-run]` | Audit architecture compliance; `--dry-run` reports findings without a blocking exit code |
+| `phanes-dna test-rules [path]` | Run isolated YAML architecture-rule fixtures (default: `.phanes/rules_test.yaml`) |
 | `phanes-dna graph` | Generate interactive Mermaid architecture diagram into `PHANES_ARCHITECTURE.md` |
 | `phanes-dna setup [agent]` | Auto-configure MCP stdio entry for AI assistants (`claude`, `cursor`, `antigravity`, `opencode`, `amazonq`, `kiro`, `all`) |
 | `phanes-dna setup-rules` | Interactive questionnaire to generate `PHANES_RULES.md` |
@@ -200,6 +201,44 @@ Once connected, agents can call:
 | `PHANES_WATCHER_MODE` | `fsnotify` (auto-detects watchman) | File watcher mode: `fsnotify`, `watchman`, or `git` |
 
 ---
+
+## Configuration, Observability, and Rule Fixtures
+
+Create `.phanes/config.yaml` in the project root to configure analysis and MCP behavior. Environment variables override the file for deployment compatibility.
+
+```yaml
+analysis:
+  exclude_patterns: ["*_test.go", "vendor/"]
+  parallel_workers: 4
+rules:
+  strict_mode: true
+  custom_rules_path: "./custom-rules/" # Markdown rule files; later files override base rules
+  language: es                           # en, es, de
+  technical_terms: ["MCP", "OpenTelemetry", "Prometheus"]
+mcp:
+  rate_limit: 100/min
+  timeout: 30s
+context:
+  budget: 800
+storage:
+  database_path: phanes.db
+observability:
+  listen_addr: "127.0.0.1:9464" # disabled when omitted
+```
+
+With `observability.listen_addr` enabled, `serve` exposes `GET /healthz` for load balancers and `GET /metrics` in Prometheus text format. MCP tool calls create OpenTelemetry spans via the process-wide provider, so connect your preferred exporter/provider in the host process when trace export is required.
+
+Rule fixtures exercise the production import-based audit in isolated SQLite stores:
+
+```yaml
+# .phanes/rules_test.yaml
+- name: "Repository should not depend on UI"
+  code: |
+    class Repo { void save() { new UI().alert(); } }
+  should_fail: true
+```
+
+Use explicit `source_layer`, `target_layer`, and `target_symbol` when a case name cannot be inferred. Run fixtures with `phanes-dna test-rules`.
 
 ## Architecture
 
