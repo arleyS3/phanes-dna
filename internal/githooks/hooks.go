@@ -11,138 +11,10 @@ import (
 	"strings"
 )
 
-const preCommitScript = `#!/bin/sh
-# Phanes DNA pre-commit hook
-# Resolve phanes-dna binary path (prioritize local dev binary)
-PHANES_BIN="phanes-dna"
-if [ -x "./phanes-dna" ]; then
-  PHANES_BIN="./phanes-dna"
-elif [ -x "$HOME/.phanes-dna/bin/phanes-dna" ]; then
-  PHANES_BIN="$HOME/.phanes-dna/bin/phanes-dna"
-fi
-
-# Determine staged files
-staged_files=$(git diff --cached --name-only)
-
-if [ -n "$staged_files" ]; then
-  violations_output=$($PHANES_BIN review)
-  blocked=false
-  
-  for file in $staged_files; do
-    # Search for the file in the violations output
-    if echo "$violations_output" | grep -q "Location: $file"; then
-      if [ "$blocked" = false ]; then
-        echo "🚨 Phanes DNA: Violations detected in your staged files:"
-        blocked=true
-      fi
-      # Print the violation block for this file
-      echo "$violations_output" | grep -B 1 -A 1 "Location: $file"
-    fi
-  done
-
-  if [ "$blocked" = true ]; then
-    # Detect if we should strictly block:
-    # 1. PHANES_STRICT_HOOKS is set to true
-    # 2. Or we detect an AI agent/editor environment (like PHANES_AGENT, GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, etc.)
-    if [ "$PHANES_STRICT_HOOKS" = "true" ] || [ -n "$PHANES_AGENT" ] || [ -n "$GEMINI_API_KEY" ] || [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$OPENAI_API_KEY" ]; then
-      echo "🚨 Phanes DNA: Commit blocked due to architecture/naming violations in your staged files!"
-      exit 1
-    else
-      echo "⚠️  Phanes DNA: Architecture/naming violations detected. Commit allowed (human mode). Set PHANES_STRICT_HOOKS=true to block."
-    fi
-  fi
-fi
-`
-
-const commitMsgScript = `#!/bin/sh
-# Phanes DNA commit-msg hook
-# Resolve phanes-dna binary path (prioritize local dev binary)
-PHANES_BIN="phanes-dna"
-if [ -x "./phanes-dna" ]; then
-  PHANES_BIN="./phanes-dna"
-elif [ -x "$HOME/.phanes-dna/bin/phanes-dna" ]; then
-  PHANES_BIN="$HOME/.phanes-dna/bin/phanes-dna"
-fi
-
-commit_msg_file=$1
-echo "🔍 Running Phanes DNA commit message check..."
-$PHANES_BIN review-commit "$commit_msg_file"
-if [ $? -ne 0 ]; then
-  echo "🚨 Phanes DNA: Commit blocked due to message violations!"
-  exit 1
-fi
-`
-
-const prePushScript = `#!/bin/sh
-# Phanes DNA pre-push hook
-# Resolve phanes-dna binary path (prioritize local dev binary)
-PHANES_BIN="phanes-dna"
-if [ -x "./phanes-dna" ]; then
-  PHANES_BIN="./phanes-dna"
-elif [ -x "$HOME/.phanes-dna/bin/phanes-dna" ]; then
-  PHANES_BIN="$HOME/.phanes-dna/bin/phanes-dna"
-fi
-
-# Read stdin lines from Git: local_ref local_sha remote_ref remote_sha
-while read local_ref local_sha remote_ref remote_sha
-do
-  # Skip if delete branch push
-  if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
-    continue
-  fi
-  
-  # Determine changed files in this push
-  if [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
-    changed_files=$(git diff --name-only HEAD --not --remotes 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null)
-    commits=$(git rev-list HEAD --not --remotes 2>/dev/null || git rev-list -n 1 HEAD)
-  else
-    changed_files=$(git diff --name-only $remote_sha..$local_sha)
-    commits=$(git rev-list $remote_sha..$local_sha)
-  fi
-
-  # Run architecture review only if there are changed files
-  if [ -n "$changed_files" ]; then
-    violations_output=$($PHANES_BIN review)
-    blocked=false
-    
-    for file in $changed_files; do
-      # Search for the file in the violations output
-      if echo "$violations_output" | grep -q "Location: $file"; then
-        if [ "$blocked" = false ]; then
-          echo "🚨 Phanes DNA: Violations detected in your pushed files:"
-          blocked=true
-        fi
-        # Print the violation block for this file
-        echo "$violations_output" | grep -B 1 -A 1 "Location: $file"
-      fi
-    done
-
-    if [ "$blocked" = true ]; then
-      if [ "$PHANES_STRICT_HOOKS" = "true" ] || [ -n "$PHANES_AGENT" ] || [ -n "$GEMINI_API_KEY" ] || [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$OPENAI_API_KEY" ]; then
-        echo "🚨 Phanes DNA: Push blocked due to architecture/naming violations in your changes!"
-        exit 1
-      else
-        echo "⚠️  Phanes DNA: Architecture/naming violations detected. Push allowed (human mode). Set PHANES_STRICT_HOOKS=true to block."
-      fi
-    fi
-  fi
-
-  for commit in $commits
-  do
-    # Run commit message validation on each commit message
-    $PHANES_BIN review-commit-sha "$commit"
-    if [ $? -ne 0 ]; then
-      if [ "$PHANES_STRICT_HOOKS" = "true" ] || [ -n "$PHANES_AGENT" ] || [ -n "$GEMINI_API_KEY" ] || [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$OPENAI_API_KEY" ]; then
-        echo "🚨 Phanes DNA: Push blocked due to invalid commit messages!"
-        exit 1
-      else
-        echo "⚠️  Phanes DNA: Invalid commit message detected for commit $commit. Push allowed (human mode)."
-      fi
-    fi
-  done
-done
-exit 0
-`
+// The pre-commit, commit-msg and pre-push scripts are composed from shared
+// fragments in gate.go so that the fail-closed verdict logic lives in exactly
+// one place. See buildPreCommitScript, buildCommitMsgScript and
+// buildPrePushScript.
 
 const postCommitScript = `#!/bin/sh
 # Phanes DNA post-commit hook
@@ -177,7 +49,7 @@ func InstallHooks(gitDir string, hookType string) error {
 
 	if hookType == "all" || hookType == "pre-commit" || hookType == "" {
 		p := filepath.Join(hooksDir, "pre-commit")
-		if err := os.WriteFile(p, []byte(preCommitScript), 0755); err != nil {
+		if err := os.WriteFile(p, []byte(buildPreCommitScript()), 0755); err != nil {
 			return fmt.Errorf("write pre-commit hook: %w", err)
 		}
 		fmt.Printf("  ✅ Installed Git hook -> %s\n", p)
@@ -185,7 +57,7 @@ func InstallHooks(gitDir string, hookType string) error {
 
 	if hookType == "all" || hookType == "commit-msg" || hookType == "" {
 		p := filepath.Join(hooksDir, "commit-msg")
-		if err := os.WriteFile(p, []byte(commitMsgScript), 0755); err != nil {
+		if err := os.WriteFile(p, []byte(buildCommitMsgScript()), 0755); err != nil {
 			return fmt.Errorf("write commit-msg hook: %w", err)
 		}
 		fmt.Printf("  ✅ Installed Git hook -> %s\n", p)
@@ -193,7 +65,7 @@ func InstallHooks(gitDir string, hookType string) error {
 
 	if hookType == "all" || hookType == "pre-push" || hookType == "" {
 		p := filepath.Join(hooksDir, "pre-push")
-		if err := os.WriteFile(p, []byte(prePushScript), 0755); err != nil {
+		if err := os.WriteFile(p, []byte(buildPrePushScript()), 0755); err != nil {
 			return fmt.Errorf("write pre-push hook: %w", err)
 		}
 		fmt.Printf("  ✅ Installed Git hook -> %s\n", p)
@@ -276,6 +148,27 @@ func checkScopeVsLayer(scope string, ctx *ScopeLayerContext) (string, error) {
 	), nil
 }
 
+// commitSubject returns the first non-empty, non-comment line of a commit
+// message: the subject.
+//
+// Conventional Commits places the type/scope grammar on the subject line only;
+// body and footers are free-form prose. Validating the whole message instead
+// rejects every commit that has a body, because Go's `.` never matches a
+// newline and `$` without `(?m)` anchors at end of text.
+//
+// Lines starting with '#' are skipped: git prepends its own instructional
+// comments to the message file.
+func commitSubject(msg string) string {
+	for _, line := range strings.Split(msg, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		return trimmed
+	}
+	return ""
+}
+
 // ValidateCommitMessageFromFile lee un mensaje de commit desde un archivo y lo valida contra las reglas de PHANES_RULES.md.
 // layerCtx is optional (nil-safe): when provided, it enables a non-blocking
 // scope-vs-layer cross-check; when nil, that cross-check is skipped silently.
@@ -284,7 +177,7 @@ func ValidateCommitMessageFromFile(msgFilePath string, rulesFilePath string, lay
 	if err != nil {
 		return fmt.Errorf("read commit message file: %w", err)
 	}
-	msg := strings.TrimSpace(string(msgBytes))
+	msg := commitSubject(string(msgBytes))
 
 	// Skip validation if it's a merge commit or a revert commit that Git automatically generates
 	if strings.HasPrefix(msg, "Merge branch") || strings.HasPrefix(msg, "Merge remote-tracking branch") || strings.HasPrefix(msg, "Revert ") {
@@ -331,7 +224,7 @@ func ValidateCommitMessageFromFile(msgFilePath string, rulesFilePath string, lay
 	// 2. Perform validations
 	if conventionalCommitsRequired {
 		// Regex for Conventional Commits: type(scope): description
-		re := regexp.MustCompile(`^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([a-zA-Z0-9_.-]+\))?: .+$`)
+		re := regexp.MustCompile(`^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([a-zA-Z0-9_.-]+\))?!?: .+$`)
 		if !re.MatchString(msg) {
 			return fmt.Errorf("commit message does not follow Conventional Commits format (e.g., 'feat(auth): add login' or 'fix: resolve bug')")
 		}
@@ -372,7 +265,7 @@ func ValidateCommitMessageFromFile(msgFilePath string, rulesFilePath string, lay
 // Commit message (e.g. "store" from "fix(store): ..."), or "" if the message
 // has no parenthesized scope.
 func extractConventionalCommitScope(msg string) string {
-	re := regexp.MustCompile(`^[a-zA-Z]+\(([a-zA-Z0-9_.-]+)\):`)
+	re := regexp.MustCompile(`^[a-zA-Z]+\(([a-zA-Z0-9_.-]+)\)!?:`)
 	match := re.FindStringSubmatch(msg)
 	if len(match) < 2 {
 		return ""
