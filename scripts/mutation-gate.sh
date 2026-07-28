@@ -68,6 +68,7 @@ fi
 
 MUTATION_MIN_EFFICACY=80
 if [ -f "$BASELINE_FILE" ]; then
+  # shellcheck source=/dev/null  # data file, resolved at run time
   . "./$BASELINE_FILE"
 fi
 

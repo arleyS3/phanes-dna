@@ -47,10 +47,24 @@ found=0
 
 # Discover targets from source rather than hardcoding a list, so a new
 # FuzzXxx function is picked up without editing this script.
-for file in $(grep -rl '^func Fuzz' --include='*_test.go' . 2>/dev/null); do
+#
+# Files and target names are read through redirection, NOT a pipe: a piped
+# `while read` runs in a subshell, and the `failed` flag set inside it would be
+# discarded when the loop ends.
+files_list=$(mktemp)
+targets_list=$(mktemp)
+trap 'rm -f "$files_list" "$targets_list"' EXIT
+
+grep -rl '^func Fuzz' --include='*_test.go' . 2>/dev/null > "$files_list" || true
+
+while IFS= read -r file; do
+  [ -n "$file" ] || continue
   package_dir="./$(dirname "$file" | sed 's|^\./||')"
 
-  for target in $(grep -oE '^func (Fuzz[A-Za-z0-9_]+)' "$file" | awk '{print $2}'); do
+  grep -oE '^func (Fuzz[A-Za-z0-9_]+)' "$file" | awk '{print $2}' > "$targets_list"
+
+  while IFS= read -r target; do
+    [ -n "$target" ] || continue
     found=$((found + 1))
     printf '   %s %s ... ' "$package_dir" "$target"
 
@@ -70,8 +84,8 @@ for file in $(grep -rl '^func Fuzz' --include='*_test.go' . 2>/dev/null); do
       failed=1
     fi
     rm -f /tmp/phanes-fuzz-$$.log
-  done
-done
+  done < "$targets_list"
+done < "$files_list"
 
 if [ "$found" -eq 0 ]; then
   echo "ℹ️  fuzz gate: no Fuzz targets found; nothing to do." >&2
