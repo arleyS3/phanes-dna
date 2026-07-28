@@ -13,63 +13,63 @@ import (
 // perfectly valid message with a body. The regex was applied to the whole
 // message, and in Go `.` does not match a newline while `$` without the `(?m)`
 // flag anchors at end of text — so every multi-line message failed.
+var conventionalCommitTestCases = []struct {
+	name    string
+	msg     string
+	wantErr bool
+}{
+	{
+		name:    "subject only",
+		msg:     "feat(qa): add mutation gate",
+		wantErr: false,
+	},
+	{
+		name:    "subject with body",
+		msg:     "feat(qa): add mutation gate\n\nThe gate scopes mutation testing to the diff.",
+		wantErr: false,
+	},
+	{
+		name:    "subject with multi-paragraph body",
+		msg:     "fix(store): correct nil check\n\nFirst paragraph.\n\nSecond paragraph with detail.",
+		wantErr: false,
+	},
+	{
+		name:    "subject with footer",
+		msg:     "feat(mcp): add tool\n\nBody text.\n\nRefs: #123",
+		wantErr: false,
+	},
+	{
+		name:    "subject with breaking change footer",
+		msg:     "feat(api)!: change response shape\n\nBODY\n\nBREAKING CHANGE: the payload is now nested.",
+		wantErr: false,
+	},
+	{
+		name:    "trailing comment lines from git are ignored",
+		msg:     "chore: tidy\n\n# Please enter the commit message for your changes.\n# On branch main",
+		wantErr: false,
+	},
+	{
+		name:    "invalid subject is still rejected even with a valid body",
+		msg:     "made some changes\n\nfeat(qa): this looks valid but is in the body",
+		wantErr: true,
+	},
+	{
+		name:    "unknown type is rejected",
+		msg:     "wibble(qa): not a real type",
+		wantErr: true,
+	},
+	{
+		name:    "missing description is rejected",
+		msg:     "feat(qa):",
+		wantErr: true,
+	},
+}
+
 func TestValidateCommitMessageAcceptsBodyAndFooters(t *testing.T) {
 	rulesMd := "# Rules\n\n## 3. Git Conventions (LLM Evaluated)\n" +
 		"- Commit messages must follow Conventional Commits specification.\n"
 
-	tests := []struct {
-		name    string
-		msg     string
-		wantErr bool
-	}{
-		{
-			name:    "subject only",
-			msg:     "feat(qa): add mutation gate",
-			wantErr: false,
-		},
-		{
-			name:    "subject with body",
-			msg:     "feat(qa): add mutation gate\n\nThe gate scopes mutation testing to the diff.",
-			wantErr: false,
-		},
-		{
-			name:    "subject with multi-paragraph body",
-			msg:     "fix(store): correct nil check\n\nFirst paragraph.\n\nSecond paragraph with detail.",
-			wantErr: false,
-		},
-		{
-			name:    "subject with footer",
-			msg:     "feat(mcp): add tool\n\nBody text.\n\nRefs: #123",
-			wantErr: false,
-		},
-		{
-			name:    "subject with breaking change footer",
-			msg:     "feat(api)!: change response shape\n\nBODY\n\nBREAKING CHANGE: the payload is now nested.",
-			wantErr: false,
-		},
-		{
-			name:    "trailing comment lines from git are ignored",
-			msg:     "chore: tidy\n\n# Please enter the commit message for your changes.\n# On branch main",
-			wantErr: false,
-		},
-		{
-			name:    "invalid subject is still rejected even with a valid body",
-			msg:     "made some changes\n\nfeat(qa): this looks valid but is in the body",
-			wantErr: true,
-		},
-		{
-			name:    "unknown type is rejected",
-			msg:     "wibble(qa): not a real type",
-			wantErr: true,
-		},
-		{
-			name:    "missing description is rejected",
-			msg:     "feat(qa):",
-			wantErr: true,
-		},
-	}
-
-	for _, tc := range tests {
+	for _, tc := range conventionalCommitTestCases {
 		t.Run(tc.name, func(t *testing.T) {
 			msgFile := writeTempCommitMsg(t, tc.msg)
 			rulesFile := writeTempRules(t, rulesMd)

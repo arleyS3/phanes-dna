@@ -140,10 +140,14 @@ func (h *DNAHandlers) HandleGetProjectDNA(ctx context.Context, request mcp.CallT
 
 	// Proactively warn the agent if PHANES_RULES.md is missing. Kept terse on
 	// purpose: this warning is charged against the same token ceiling.
+	//
+	// The lookup is by the SERVED project id, not projects[0]. Reading the first
+	// row made the warning describe an arbitrary project whenever the database
+	// held more than one, so an agent could be told the rules were missing while
+	// the file existed — inviting it to overwrite them.
 	var warningPrefix string
-	projects, errProj := h.Store.ListProjects(ctx)
-	if errProj == nil && len(projects) > 0 {
-		mdPath := filepath.Join(projects[0].RootPath, "PHANES_RULES.md")
+	if project, errProj := h.Store.GetProject(ctx, h.ProjectID); errProj == nil && project != nil {
+		mdPath := filepath.Join(project.RootPath, "PHANES_RULES.md")
 		if _, errStat := os.Stat(mdPath); errStat != nil {
 			warningPrefix = "🚨 PHANES: PHANES_RULES.md missing; run setup_project_rules.\n"
 		}
@@ -244,18 +248,17 @@ func (h *DNAHandlers) HandleReviewArchitecture(ctx context.Context, request mcp.
 		return mcp.NewToolResultError(fmt.Sprintf("failed to list violations: %v", err)), nil
 	}
 
-	if len(violations) == 0 {
-		return mcp.NewToolResultText("✅ No architecture violations detected in project."), nil
+	if violations == nil {
+		violations = []*dna.Violation{}
 	}
 	h.Metrics.ObserveViolations(violations)
 
-	var result string
-	for i, v := range violations {
-		result += fmt.Sprintf("[%d] %s: %s (Severity: %s)\n    Location: %s\n    Recommendation: %s\n\n",
-			i+1, v.Rule, v.Message, v.Severity, v.Location, v.Message)
+	data, err := json.MarshalIndent(violations, "", "  ")
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("failed to marshal violations to JSON: %v", err)), nil
 	}
 
-	return mcp.NewToolResultText(result), nil
+	return mcp.NewToolResultText(string(data)), nil
 }
 
 func (h *DNAHandlers) HandleSetupProjectRules(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -434,21 +437,15 @@ func (h *DNAHandlers) HandleGetImpactRadius(ctx context.Context, request mcp.Cal
 
 func (h *DNAHandlers) HandleValidateCode(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := request.Params.Arguments
-	var filePath string
-	var content string
+	var filePath, content string
 	if args != nil {
 		filePath, _ = args["file_path"].(string)
 		content, _ = args["content"].(string)
 	}
-
-	if filePath == "" {
-		return mcp.NewToolResultError("missing required string parameter: file_path"), nil
-	}
-	if content == "" {
-		return mcp.NewToolResultError("missing required string parameter: content"), nil
+	if filePath == "" || content == "" {
+		return mcp.NewToolResultError("missing required parameter: file_path or content"), nil
 	}
 
-	// Get project root path from the database
 	projects, err := h.Store.ListProjects(ctx)
 	if err != nil || len(projects) == 0 {
 		return mcp.NewToolResultError("no active project found in store to fetch conventions"), nil
@@ -458,30 +455,25 @@ func (h *DNAHandlers) HandleValidateCode(ctx context.Context, request mcp.CallTo
 	// 1. Validate imports
 	violations := analyzer.ValidateImports(projectRoot, filePath, content)
 	if len(violations) > 0 {
-		var resText string
-		resText += "🚨 [PHANES IMPORT VIOLATIONS DETECTED]:\n"
-		for _, v := range violations {
-			resText += fmt.Sprintf("- %s\n", v)
-		}
-		return mcp.NewToolResultText(resText), nil
+		return mcp.NewToolResultText(formatImportViolations(violations)), nil
 	}
 
-	// 2. Validate compilation in pre-flight sandbox
+	// 2. Validate compilation
 	compErrors, compErr := analyzer.ValidateCompilation(projectRoot, filePath, content)
 	if compErr != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("internal sandbox error: %v", compErr)), nil
 	}
-
 	if len(compErrors) > 0 {
-		var resText string
-		resText += "🚨 [PHANES COMPILATION ERRORS DETECTED]:\n"
-		for _, e := range compErrors {
-			resText += fmt.Sprintf("- %s\n", e)
-		}
-		return mcp.NewToolResultText(resText), nil
+		return mcp.NewToolResultText(formatCompilationErrors(compErrors)), nil
 	}
 
-	return mcp.NewToolResultText("✅ No dependency or compilation conflicts detected. Code compiles perfectly!"), nil
+	// 3. Validate code health
+	healthViolations := checkPreflightHealth(ctx, projectRoot, filePath, content)
+	if len(healthViolations) > 0 {
+		return mcp.NewToolResultText(formatHealthViolations(healthViolations)), nil
+	}
+
+	return mcp.NewToolResultText("✅ No dependency, compilation, or code health conflicts detected. Code compiles perfectly!"), nil
 }
 
 func (h *DNAHandlers) HandleGetContextTelepathy(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {

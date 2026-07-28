@@ -175,7 +175,7 @@ func goRingsBody(testCmd string) string {
 //     CI ratchet, which has the stored baseline needed to compare counts.
 func architectureReviewFragment(filesVar, label string) string {
 	return `if [ -n "$` + filesVar + `" ]; then
-  phanes_violations=$($PHANES_BIN review 2>/dev/null)
+  phanes_violations=$($PHANES_BIN review --base origin/main 2>/dev/null)
   phanes_blocking=0
   phanes_warned=0
   for phanes_file in $` + filesVar + `; do
@@ -186,27 +186,33 @@ func architectureReviewFragment(filesVar, label string) string {
       continue
     fi
 
-    phanes_health=$(echo "$phanes_block" | grep 'code-health-')
-    phanes_layer=$(echo "$phanes_block" | grep '^ \[' | grep -v 'code-health-')
+    phanes_health=$(echo "$phanes_block" | grep 'code-health-' | grep -v '\[BLOCK\]')
+    phanes_non_health=$(echo "$phanes_block" | grep '^ \[' | grep -v 'code-health-')
+    phanes_new_health=$(echo "$phanes_block" | grep '^ \[' | grep 'code-health-' | grep '\[BLOCK\]')
 
     if [ -n "$phanes_health" ]; then
       if [ "$phanes_warned" -eq 0 ]; then
-        echo "⚠️  Phanes DNA: code-health findings in your ` + label + ` (not blocking; the CI ratchet holds the ceiling):" >&2
+        echo "⚠️  Phanes DNA: code-health findings in your ` + label + ` (not blocking):" >&2
         phanes_warned=1
       fi
       echo "$phanes_health" >&2
     fi
 
-    if [ -n "$phanes_layer" ]; then
+    if [ -n "$phanes_non_health" ] || [ -n "$phanes_new_health" ]; then
       if [ "$phanes_blocking" -eq 0 ]; then
-        echo "🚨 Phanes DNA: architecture violations in your ` + label + `:" >&2
+        echo "🚨 Phanes DNA: blocking violations in your ` + label + `:" >&2
         phanes_blocking=1
       fi
-      echo "$phanes_layer" >&2
+      if [ -n "$phanes_non_health" ]; then
+        echo "$phanes_non_health" >&2
+      fi
+      if [ -n "$phanes_new_health" ]; then
+        echo "$phanes_new_health" >&2
+      fi
     fi
   done
   if [ "$phanes_blocking" -eq 1 ]; then
-    phanes_gate_fail "architecture/layer violations detected (zero tolerance)."
+    phanes_gate_fail "blocking violations detected (zero tolerance for architecture or new code-health violations)."
   fi
 fi
 `

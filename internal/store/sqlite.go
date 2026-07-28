@@ -542,52 +542,75 @@ func (s *Store) InsertViolation(ctx context.Context, v *dna.Violation) (int64, e
 
 // GetViolations returns all stored violations, recalculating active architecture rules first.
 func (s *Store) GetViolations(ctx context.Context) ([]*dna.Violation, error) {
-	// Clear all previous violations globally before auditing all projects
 	_, _ = s.db.ExecContext(ctx, "DELETE FROM violations")
 
 	projects, err := s.ListProjects(ctx)
 	if err == nil {
-		for _, p := range projects {
-			// Try to sync rules from PHANES_RULES.md in the project root if it exists
-			mdPath := filepath.Join(p.RootPath, "PHANES_RULES.md")
-			if _, errStat := os.Stat(mdPath); errStat == nil {
-				_ = s.SyncRulesFromMarkdown(ctx, mdPath)
-			}
-
-			if errAud := s.AuditArchitecture(ctx, p.ID); errAud != nil {
-				fmt.Fprintf(os.Stderr, "  ⚠️ Architecture audit failed for project %d: %v\n", p.ID, errAud)
-			}
-
-			if errNaming := s.AuditNamingConventions(ctx, p.ID); errNaming != nil {
-				fmt.Fprintf(os.Stderr, "  ⚠️ Naming audit failed for project %d: %v\n", p.ID, errNaming)
-			}
-
-			if errEmoji := s.AuditNoEmojisInComments(ctx, p.ID); errEmoji != nil {
-				fmt.Fprintf(os.Stderr, "  ⚠️ Emoji audit failed for project %d: %v\n", p.ID, errEmoji)
-			}
-
-			if errHealth := s.AuditCodeHealth(ctx, p.ID); errHealth != nil {
-				fmt.Fprintf(os.Stderr, "  ⚠️ Code health audit failed for project %d: %v\n", p.ID, errHealth)
-			}
-		}
+		s.runAllAudits(ctx, projects)
 	}
 
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT file, severity, rule_ref, recommendation FROM violations ORDER BY id`)
+		`SELECT id, file, severity, rule_ref, recommendation, line, from_class, to_class FROM violations ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list violations: %w", err)
 	}
 	defer rows.Close()
 
+	violations, err := s.scanViolations(rows)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(projects) > 0 {
+		s.EnrichViolations(ctx, violations, projects[0].RootPath)
+	}
+	return violations, nil
+}
+
+func (s *Store) runAllAudits(ctx context.Context, projects []*dna.Project) {
+	for _, p := range projects {
+		mdPath := filepath.Join(p.RootPath, "PHANES_RULES.md")
+		if _, errStat := os.Stat(mdPath); errStat == nil {
+			_ = s.SyncRulesFromMarkdown(ctx, mdPath)
+		}
+
+		if errAud := s.AuditArchitecture(ctx, p.ID); errAud != nil {
+			fmt.Fprintf(os.Stderr, "  ⚠️ Architecture audit failed for project %d: %v\n", p.ID, errAud)
+		}
+
+		if errNaming := s.AuditNamingConventions(ctx, p.ID); errNaming != nil {
+			fmt.Fprintf(os.Stderr, "  ⚠️ Naming audit failed for project %d: %v\n", p.ID, errNaming)
+		}
+
+		if errEmoji := s.AuditNoEmojisInComments(ctx, p.ID); errEmoji != nil {
+			fmt.Fprintf(os.Stderr, "  ⚠️ Emoji audit failed for project %d: %v\n", p.ID, errEmoji)
+		}
+
+		if errHealth := s.AuditCodeHealth(ctx, p.ID); errHealth != nil {
+			fmt.Fprintf(os.Stderr, "  ⚠️ Code health audit failed for project %d: %v\n", p.ID, errHealth)
+		}
+	}
+}
+
+func (s *Store) scanViolations(rows *sql.Rows) ([]*dna.Violation, error) {
 	var violations []*dna.Violation
 	for rows.Next() {
 		var v dna.Violation
-		if err := rows.Scan(&v.Location, &v.Severity, &v.Rule, &v.Message); err != nil {
+		var line int
+		var fromClass, toClass string
+		if err := rows.Scan(&v.ID, &v.Location, &v.Severity, &v.Rule, &v.Message, &line, &fromClass, &toClass); err != nil {
 			return nil, fmt.Errorf("scan violation: %w", err)
+		}
+		v.Line = line
+		if strings.HasPrefix(v.Rule, "code-health") {
+			v.Function = fromClass
 		}
 		violations = append(violations, &v)
 	}
-	return violations, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return violations, nil
 }
 
 // AuditArchitecture recalculates architectural violations based on imported dependencies and layer rules.

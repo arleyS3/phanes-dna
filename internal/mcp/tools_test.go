@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -521,6 +522,30 @@ func TestHandleReviewArchitecture_CombinedCodeHealthAndArchitectureViolations(t 
 	}
 	if !strings.Contains(text, "code-health-god-object") {
 		t.Errorf("expected code-health-god-object violation in combined output, got: %s", text)
+	}
+
+	var resultViolations []*dna.Violation
+	if err := json.Unmarshal([]byte(text), &resultViolations); err != nil {
+		t.Fatalf("expected JSON response, got error: %v, raw text: %q", err, text)
+	}
+
+	foundGodObject := false
+	for _, v := range resultViolations {
+		if v.Rule == "code-health-god-object" {
+			foundGodObject = true
+			if v.Limit != 20 {
+				t.Errorf("expected limit 20 for god object, got %d", v.Limit)
+			}
+			if v.Actual != 25 {
+				t.Errorf("expected actual 25 for god object, got %d", v.Actual)
+			}
+			if v.SuggestedFix != "split_file" {
+				t.Errorf("expected suggested_fix split_file, got %q", v.SuggestedFix)
+			}
+		}
+	}
+	if !foundGodObject {
+		t.Errorf("expected god object violation in JSON array")
 	}
 }
 

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -19,10 +18,8 @@ import (
 	"github.com/arleyS3/phanes-dna/internal/dna"
 	"github.com/arleyS3/phanes-dna/internal/doctor"
 	"github.com/arleyS3/phanes-dna/internal/githooks"
-	"github.com/arleyS3/phanes-dna/internal/indexer"
 	"github.com/arleyS3/phanes-dna/internal/mcp"
 	"github.com/arleyS3/phanes-dna/internal/observability"
-	"github.com/arleyS3/phanes-dna/internal/rulestest"
 	"github.com/arleyS3/phanes-dna/internal/setup"
 	"github.com/arleyS3/phanes-dna/internal/store"
 	"github.com/arleyS3/phanes-dna/internal/tui"
@@ -348,6 +345,34 @@ func runAnalyze(st *store.Store) {
 	fmt.Printf("✅ Analysis complete. Indexed %d multi-stack source files into project ID %d.\n", filesCount, projID)
 }
 
+// resolveServeProject picks the project the MCP server should serve and the path
+// the file watcher should follow, given a working directory.
+//
+// Resolution is by working directory, NOT by "the first row in the database".
+// Taking projects[0] meant any extra project row hijacked the server: a stray
+// row made every tool answer from an empty project while the watcher followed a
+// path that did not exist.
+//
+// When the working directory has no indexed project yet, the watcher still
+// follows it and the caller is told to run `analyze`, so serve degrades into a
+// usable state instead of silently serving the wrong project.
+func resolveServeProject(ctx context.Context, st *store.Store, workingDir string) (int64, string) {
+	absPath, err := filepath.Abs(workingDir)
+	if err != nil {
+		absPath = workingDir
+	}
+
+	if project, errGet := st.GetProjectByPath(ctx, absPath); errGet == nil && project != nil {
+		return project.ID, project.RootPath
+	}
+
+	fmt.Fprintf(os.Stderr,
+		"⚠️  Phanes DNA: no indexed project for %s; run 'phanes-dna analyze .' so the MCP tools have data.\n",
+		absPath)
+
+	return 1, absPath
+}
+
 func runServe(st *store.Store, cfg config.Config) {
 	ctx := context.Background()
 	var healthServer *http.Server
@@ -367,15 +392,7 @@ func runServe(st *store.Store, cfg config.Config) {
 		fmt.Printf("📡 Health and Prometheus metrics available at %s/healthz and %s/metrics\n", cfg.Observability.ListenAddr, cfg.Observability.ListenAddr)
 	}
 
-	projects, err := st.ListProjects(ctx)
-	var projID int64 = 1
-	var projectPath string
-	if err == nil && len(projects) > 0 {
-		projID = projects[0].ID
-		projectPath = projects[0].RootPath
-	} else if absPath, errAbs := filepath.Abs("."); errAbs == nil {
-		projectPath = absPath
-	}
+	projID, projectPath := resolveServeProject(ctx, st, ".")
 	if projectPath != "" {
 		go func() {
 			w, err := watcher.NewWatcher(projectPath, func(path string) {
@@ -398,10 +415,7 @@ func runServe(st *store.Store, cfg config.Config) {
 }
 
 func runReview(st *store.Store, cfg config.Config) {
-	fs := flag.NewFlagSet("review", flag.ExitOnError)
-	strict := fs.Bool("strict", cfg.Rules.StrictMode, "Exit with non-zero code if architecture violations are found")
-	ci := fs.Bool("ci", false, "Output GitHub Actions annotations format")
-	dryRun := fs.Bool("dry-run", false, "Report violations without returning a blocking exit code")
+	fs, strict, ci, dryRun, base := parseReviewFlags(cfg)
 	if len(os.Args) > 2 {
 		fs.Parse(os.Args[2:])
 	}
@@ -421,23 +435,85 @@ func runReview(st *store.Store, cfg config.Config) {
 		return
 	}
 	observability.Default().ObserveViolations(violations)
+
+	isNew := calculateRatchet(ctx, cfg, *base, violations)
+	blockingCount := countBlockingViolations(violations, isNew)
+
 	compression := dna.CompressionOptions{Language: cfg.Rules.Language, TechnicalTerms: cfg.Rules.TechnicalTerms}
-	if *ci {
-		fmt.Printf("::group::Phanes DNA Review (%d violations)\n", len(violations))
+	printReviewResults(*ci, violations, isNew, blockingCount, compression)
+
+	if !*dryRun && (*strict || *ci) && blockingCount > 0 {
+		os.Exit(1)
+	}
+}
+
+func parseReviewFlags(cfg config.Config) (*flag.FlagSet, *bool, *bool, *bool, *string) {
+	fs := flag.NewFlagSet("review", flag.ExitOnError)
+	strict := fs.Bool("strict", cfg.Rules.StrictMode, "Exit with non-zero code if architecture violations are found")
+	ci := fs.Bool("ci", false, "Output GitHub Actions annotations format")
+	dryRun := fs.Bool("dry-run", false, "Report violations without returning a blocking exit code")
+	base := fs.String("base", "", "Baseline git reference to compare code-health violations against (e.g. origin/main)")
+	return fs, strict, ci, dryRun, base
+}
+
+func calculateRatchet(ctx context.Context, cfg config.Config, base string, violations []*dna.Violation) map[*dna.Violation]bool {
+	isNew := make(map[*dna.Violation]bool)
+	if base != "" {
+		baselineViolations, changedFiles, errBase := getBaselineViolations(ctx, cfg, base)
+		if errBase != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  Phanes DNA: baseline reference '%s' could not be audited: %v. Treating all violations as blocking.\n", base, errBase)
+			for _, v := range violations {
+				isNew[v] = true
+			}
+		} else {
+			isNew = compareRatchet(violations, baselineViolations, changedFiles)
+		}
+	} else {
+		for _, v := range violations {
+			isNew[v] = true
+		}
+	}
+	return isNew
+}
+
+func countBlockingViolations(violations []*dna.Violation, isNew map[*dna.Violation]bool) int {
+	blockingCount := 0
+	for _, v := range violations {
+		if isNew[v] {
+			blockingCount++
+		}
+	}
+	return blockingCount
+}
+
+func printReviewResults(ci bool, violations []*dna.Violation, isNew map[*dna.Violation]bool, blockingCount int, compression dna.CompressionOptions) {
+	if ci {
+		fmt.Printf("::group::Phanes DNA Review (%d violations, %d blocking)\n", len(violations), blockingCount)
 		for _, violation := range violations {
 			message := dna.CompressWithOptions(violation.Message, dna.Normal, compression).Text
-			fmt.Printf("::error file=%s,title=%s::%s\n", violation.Location, violation.Rule, message)
+			if isNew[violation] {
+				fmt.Printf("::error file=%s,title=%s::%s\n", violation.Location, violation.Rule, message)
+			} else {
+				fmt.Printf("::warning file=%s,title=%s::[PRE-EXISTING] %s\n", violation.Location, violation.Rule, message)
+			}
 		}
 		fmt.Println("::endgroup::")
 	} else {
-		fmt.Printf("🚨 Found %d architecture violation(s):\n", len(violations))
+		if blockingCount > 0 {
+			fmt.Printf("🚨 Found %d blocking architecture/new code-health violation(s):\n", blockingCount)
+		} else {
+			fmt.Println("✅ No blocking violations found (all findings are pre-existing code-health warnings).")
+		}
+
 		for index, violation := range violations {
 			message := dna.CompressWithOptions(violation.Message, dna.Normal, compression).Text
-			fmt.Printf(" [%d] %s: %s (%s)\n     Location: %s\n     Caveman Summary: %s\n", index+1, violation.Rule, violation.Message, violation.Severity, violation.Location, message)
+			prefix := "🚨 [BLOCK]"
+			if !isNew[violation] {
+				prefix = "⚠️  [WARN]"
+			}
+			fmt.Printf(" [%d] %s %s: %s (%s)\n     Location: %s\n     Caveman Summary: %s\n",
+				index+1, prefix, violation.Rule, violation.Message, violation.Severity, violation.Location, message)
 		}
-	}
-	if !*dryRun && (*strict || *ci) {
-		os.Exit(1)
 	}
 }
 
@@ -592,246 +668,4 @@ func calculateFileHash(path string) (string, error) {
 	h := fnv.New64a()
 	_, _ = h.Write(content)
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func runWatch(st *store.Store) {
-	targetDir := "."
-	if len(os.Args) > 2 {
-		targetDir = os.Args[2]
-	}
-
-	absPath, err := filepath.Abs(targetDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Invalid path: %v\n", err)
-		os.Exit(1)
-	}
-
-	ctx := context.Background()
-	proj, err := st.GetProjectByPath(ctx, absPath)
-	if err != nil || proj == nil {
-		projName := filepath.Base(absPath)
-		projID, err := st.InsertProject(ctx, &dna.Project{
-			Name:       projName,
-			RootPath:   absPath,
-			DetectedAt: time.Now(),
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Failed to register project for watching: %v\n", err)
-			os.Exit(1)
-		}
-		proj = &dna.Project{ID: projID, RootPath: absPath, Name: projName}
-	}
-
-	fmt.Printf("🔮 Starting Phanes Context Telepathy Watcher on %s...\n", absPath)
-
-	w, err := watcher.NewWatcher(absPath, func(path string) {
-		fmt.Printf("📝 Detected change: %s. Re-indexing & pre-warming bundle...\n", filepath.Base(path))
-		if err := watcher.IncrementalIndex(ctx, st, proj.ID, path); err != nil {
-			fmt.Fprintf(os.Stderr, "  ⚠️ Incremental index failed: %v\n", err)
-		} else {
-			fmt.Printf("  ✅ Done!\n")
-		}
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to initialize watcher: %v\n", err)
-		os.Exit(1)
-	}
-
-	if err := w.Start(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "Watcher stopped with error: %v\n", err)
-		os.Exit(1)
-	}
-}
-
-func runCreateCheckpoint(st *store.Store, name string) {
-	ctx := context.Background()
-	proj, err := st.GetProjectByPath(ctx, ".")
-	if err != nil || proj == nil {
-		projs, _ := st.ListProjects(ctx)
-		if len(projs) > 0 {
-			proj = projs[0]
-		} else {
-			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
-			os.Exit(1)
-		}
-	}
-	if err := st.CreateCheckpoint(ctx, proj.ID, name); err != nil {
-		fmt.Printf("❌ Failed to create checkpoint: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("✅ Checkpoint '%s' created successfully for project '%s'!\n", name, proj.Name)
-}
-
-func runRestoreCheckpoint(st *store.Store, name string) {
-	ctx := context.Background()
-	proj, err := st.GetProjectByPath(ctx, ".")
-	if err != nil || proj == nil {
-		projs, _ := st.ListProjects(ctx)
-		if len(projs) > 0 {
-			proj = projs[0]
-		} else {
-			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
-			os.Exit(1)
-		}
-	}
-	if err := st.RestoreCheckpoint(ctx, proj.ID, name); err != nil {
-		fmt.Printf("❌ Failed to restore checkpoint: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("✅ Project state successfully restored from checkpoint '%s'!\n", name)
-}
-
-func runListCheckpoints(st *store.Store) {
-	ctx := context.Background()
-	proj, err := st.GetProjectByPath(ctx, ".")
-	if err != nil || proj == nil {
-		projs, _ := st.ListProjects(ctx)
-		if len(projs) > 0 {
-			proj = projs[0]
-		} else {
-			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
-			os.Exit(1)
-		}
-	}
-	list, err := st.ListCheckpoints(ctx, proj.ID)
-	if err != nil {
-		fmt.Printf("❌ Failed to list checkpoints: %v\n", err)
-		os.Exit(1)
-	}
-	if len(list) == 0 {
-		fmt.Println("No checkpoints found.")
-		return
-	}
-	fmt.Println("Saved Checkpoints:")
-	for _, name := range list {
-		fmt.Printf("- %s\n", name)
-	}
-}
-
-func runReviewDegradation(st *store.Store) {
-	ctx := context.Background()
-	proj, err := st.GetProjectByPath(ctx, ".")
-	if err != nil || proj == nil {
-		projs, _ := st.ListProjects(ctx)
-		if len(projs) > 0 {
-			proj = projs[0]
-		} else {
-			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
-			os.Exit(1)
-		}
-	}
-	degradations, err := st.CompareDegradation(ctx, proj.ID)
-	if err != nil {
-		fmt.Printf("❌ Error checking degradation: %v\n", err)
-		os.Exit(1)
-	}
-	if len(degradations) == 0 {
-		fmt.Println("✅ No architectural degradation detected compared to the last checkpoint.")
-		return
-	}
-	fmt.Println("🚨 ARCHITECTURAL DEGRADATION DETECTED:")
-	for _, deg := range degradations {
-		fmt.Printf("- %s\n", deg)
-	}
-}
-
-func runHeatmap(st *store.Store) {
-	ctx := context.Background()
-	proj, err := st.GetProjectByPath(ctx, ".")
-	if err != nil || proj == nil {
-		projs, _ := st.ListProjects(ctx)
-		if len(projs) > 0 {
-			proj = projs[0]
-		} else {
-			fmt.Println("❌ No project analyzed yet. Please run 'phanes-dna analyze' first.")
-			os.Exit(1)
-		}
-	}
-	heatmap, err := st.GetDependencyHeatmap(ctx, proj.ID)
-	if err != nil {
-		fmt.Printf("❌ Error calculating heatmap: %v\n", err)
-		os.Exit(1)
-	}
-	if len(heatmap) == 0 {
-		fmt.Println("No dependency churn found. You need at least 2 checkpoints to compute the heatmap.")
-		return
-	}
-
-	type entry struct {
-		edge  string
-		count int
-	}
-	var entries []entry
-	for k, v := range heatmap {
-		entries = append(entries, entry{k, v})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].count > entries[j].count
-	})
-
-	fmt.Println("🔥 DEPENDENCY HEATMAP (Edge Churn Frequency):")
-	for _, e := range entries {
-		fmt.Printf("  %d changes: %s\n", e.count, e.edge)
-	}
-}
-
-func runAnalyzeConfigured(st *store.Store, cfg config.Config) {
-	targetDir := "."
-	if len(os.Args) > 2 {
-		targetDir = os.Args[2]
-	}
-	absPath, err := filepath.Abs(targetDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Invalid path: %v\n", err)
-		os.Exit(1)
-	}
-	ctx := context.Background()
-	project, err := st.GetProjectByPath(ctx, absPath)
-	if err != nil || project == nil {
-		projectID, err := st.InsertProject(ctx, &dna.Project{Name: filepath.Base(absPath), RootPath: absPath, DetectedAt: time.Now()})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Failed to register project: %v\n", err)
-			os.Exit(1)
-		}
-		project = &dna.Project{ID: projectID, RootPath: absPath, Name: filepath.Base(absPath)}
-	} else {
-		_ = st.UpdateProjectTimestamp(ctx, project.ID, time.Now())
-	}
-
-	fmt.Printf("🔍 Analyzing multi-stack project '%s' at %s with %d worker(s)...\n", project.Name, absPath, cfg.Analysis.ParallelWorkers)
-	started := time.Now()
-	result, err := indexer.Index(ctx, st, project.ID, absPath, indexer.Options{ExcludePatterns: cfg.Analysis.ExcludePatterns, ParallelWorkers: cfg.Analysis.ParallelWorkers})
-	observability.Default().ObserveIndexing(time.Since(started))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Analysis failed: %v\n", err)
-		os.Exit(1)
-	}
-	for _, parseErr := range result.ParseErrors {
-		fmt.Fprintf(os.Stderr, "  ⚠️ %v\n", parseErr)
-	}
-	fmt.Printf("✅ Analysis complete. Indexed %d source file(s), skipped %d unchanged file(s), in %s.\n", result.IndexedFiles, result.SkippedFiles, time.Since(started).Round(time.Millisecond))
-}
-
-func runRuleTests() {
-	path := filepath.Join(".phanes", "rules_test.yaml")
-	if len(os.Args) > 2 {
-		path = os.Args[2]
-	}
-	report, err := rulestest.RunFile(path)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Rule tests failed to run: %v\n", err)
-		os.Exit(1)
-	}
-	for _, outcome := range report.Outcomes {
-		status := "✅"
-		if !outcome.Passed {
-			status = "❌"
-		}
-		fmt.Printf("%s %s: expected failure=%t, detected=%t (%d violation(s))\n", status, outcome.Name, outcome.Expected, outcome.Detected, outcome.Violations)
-	}
-	if report.Failed() > 0 {
-		fmt.Fprintf(os.Stderr, "%d rule test(s) failed.\n", report.Failed())
-		os.Exit(1)
-	}
-	fmt.Printf("✅ %d rule test(s) passed.\n", len(report.Outcomes))
 }
