@@ -218,4 +218,3 @@ public class PaymentService {}`
 		t.Errorf("missing expected violations in results: %v", violations)
 	}
 }
-

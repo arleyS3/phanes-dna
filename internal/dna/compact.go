@@ -9,8 +9,8 @@ import (
 // FormatCompactGraph groups edges by (Symbol, FilePath, Level) and produces
 // one line per group listing the dep_types.
 //
-//   Symbol (file) → depType1, depType2
-//   L1 Symbol (file) → depType1
+//	Symbol (file) → depType1, depType2
+//	L1 Symbol (file) → depType1
 //
 // Groups share a line only when all fields (Symbol, FilePath, Level) match.
 // Edges are sorted by Symbol for deterministic output.

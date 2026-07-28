@@ -781,4 +781,3 @@ func TestBuildStructuralEmbeddings_CompactVsFlatEdgeCount(t *testing.T) {
 		}
 	}
 }
-
