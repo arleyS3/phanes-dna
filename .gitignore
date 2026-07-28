@@ -22,6 +22,14 @@ sample-js/
 .atl/
 .codegraph/
 
+# Compiled test binaries
+*.test
+
+# Quality gate artifacts
+.phanes/mutation-report.json
+.phanes/coverage.out
+.phanes/bypass.log
+
 # IDE & OS files
 .DS_Store
 .idea/
