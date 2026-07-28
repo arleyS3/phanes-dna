@@ -840,3 +840,193 @@ func TestHandleReadTelepathyContext(t *testing.T) {
 		t.Errorf("expected OrderController in bundle, got: %s", tc.Text)
 	}
 }
+
+func TestHandleReadProjectOverview_NormalProject(t *testing.T) {
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create memory store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	tmpDir, err := os.MkdirTemp("", "phanes-overview-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// go.mod for technology detection
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module test\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// PHANES_RULES.md
+	rulesContent := "# Architecture Rules\n\nServices must not depend on controllers\nComments in English\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "PHANES_RULES.md"), []byte(rulesContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Source files on disk + in DB
+	if err := os.MkdirAll(filepath.Join(tmpDir, "cmd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "cmd", "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmpDir, "internal", "mcp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "internal", "mcp", "tools.go"), []byte("package mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmpDir, "internal", "dna"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	projID, err := st.InsertProject(ctx, &dna.Project{Name: "test-proj", RootPath: tmpDir})
+	if err != nil {
+		t.Fatalf("InsertProject: %v", err)
+	}
+
+	for _, p := range []string{"cmd/main.go", "internal/mcp/tools.go", "internal/dna/model.go"} {
+		if _, err := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: p}); err != nil {
+			t.Fatalf("InsertSourceFile(%s): %v", p, err)
+		}
+	}
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.ReadResourceRequest{}
+	req.Params.URI = "project://overview"
+
+	res, err := handlers.HandleReadProjectOverview(ctx, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res) == 0 {
+		t.Fatalf("expected resource content response")
+	}
+	tc, ok := res[0].(mcp.TextResourceContents)
+	if !ok {
+		t.Fatalf("expected TextResourceContents, got %T", res[0])
+	}
+	text := tc.Text
+	if text == "" {
+		t.Fatal("overview must not be empty")
+	}
+	if !strings.HasPrefix(text, "[PHANES CONTEXT]") {
+		t.Errorf("expected [PHANES CONTEXT] header prefix")
+	}
+	if !strings.Contains(text, "budget=") {
+		t.Errorf("expected budget= in header")
+	}
+	if !strings.Contains(text, "Go") {
+		t.Errorf("expected Go technology detection, got:\n%s", text)
+	}
+	if !strings.Contains(text, "Architecture Rules") && !strings.Contains(text, "architecture rules") {
+		t.Errorf("expected PHANES_RULES.md content in overview, got:\n%s", text)
+	}
+}
+
+func TestHandleReadProjectOverview_EmptyProject(t *testing.T) {
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create memory store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	tmpDir, err := os.MkdirTemp("", "phanes-overview-empty-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// No go.mod, no PHANES_RULES.md, no source files in DB
+	projID, err := st.InsertProject(ctx, &dna.Project{Name: "empty-proj", RootPath: tmpDir})
+	if err != nil {
+		t.Fatalf("InsertProject: %v", err)
+	}
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.ReadResourceRequest{}
+	req.Params.URI = "project://overview"
+
+	res, err := handlers.HandleReadProjectOverview(ctx, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res) == 0 {
+		t.Fatalf("expected resource content response")
+	}
+	tc, ok := res[0].(mcp.TextResourceContents)
+	if !ok {
+		t.Fatalf("expected TextResourceContents, got %T", res[0])
+	}
+	text := tc.Text
+	if text == "" {
+		t.Fatal("overview must not be empty even for empty project")
+	}
+	if !strings.HasPrefix(text, "[PHANES CONTEXT]") {
+		t.Errorf("expected [PHANES CONTEXT] header prefix")
+	}
+}
+
+func TestHandleReadProjectOverview_BudgetTruncation(t *testing.T) {
+	t.Setenv("PHANES_CONTEXT_BUDGET", "40")
+
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to create memory store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	tmpDir, err := os.MkdirTemp("", "phanes-overview-budget-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// Many source files to blow past tiny budget
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module test\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	projID, err := st.InsertProject(ctx, &dna.Project{Name: "budget-proj", RootPath: tmpDir})
+	if err != nil {
+		t.Fatalf("InsertProject: %v", err)
+	}
+
+	for i := 0; i < 50; i++ {
+		p := fmt.Sprintf("src/file%d.go", i)
+		if _, err := st.InsertSourceFile(ctx, projID, &dna.SourceFile{Path: p}); err != nil {
+			t.Fatalf("InsertSourceFile: %v", err)
+		}
+	}
+
+	handlers := NewDNAHandlers(st, projID)
+	req := mcp.ReadResourceRequest{}
+	req.Params.URI = "project://overview"
+
+	res, err := handlers.HandleReadProjectOverview(ctx, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res) == 0 {
+		t.Fatalf("expected resource content response")
+	}
+	tc, ok := res[0].(mcp.TextResourceContents)
+	if !ok {
+		t.Fatalf("expected TextResourceContents, got %T", res[0])
+	}
+	text := tc.Text
+	if got := dna.EstimateTokens(text); got > 40 {
+		t.Fatalf("response exceeded configured budget: %d tokens\n---\n%s", got, text)
+	}
+	if !strings.Contains(text, "budget=40") {
+		t.Errorf("response must disclose budget=40, got:\n%s", text)
+	}
+	if !strings.Contains(text, "true") {
+		t.Errorf("expected truncated=true in header for budget-limited output, got:\n%s", text)
+	}
+}

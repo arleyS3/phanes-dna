@@ -137,6 +137,8 @@ func buildServer(st *store.Store, projectID int64, options ServerOptions) *serve
 
 	resTelepathy := mcp.NewResource("telepathy://context", "Latest Predictive Context", mcp.WithMIMEType("text/plain"), mcp.WithResourceDescription("Returns the pre-warmed Caveman bundle of the class/struct most likely to be queried next based on real-time editor mutations"))
 	s.AddResource(resTelepathy, handlers.HandleReadTelepathyContext)
+	resOverview := mcp.NewResource("project://overview", "Project Overview", mcp.WithMIMEType("text/plain"), mcp.WithResourceDescription("Caveman-compressed project overview covering directory tree, source files, detected technologies, and PHANES_RULES.md"))
+	s.AddResource(resOverview, handlers.HandleReadProjectOverview)
 	return s
 }
 

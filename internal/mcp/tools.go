@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -528,6 +529,224 @@ func (h *DNAHandlers) HandleReadTelepathyContext(ctx context.Context, request mc
 			Text: bundle,
 		},
 	}, nil
+}
+
+// HandleReadProjectOverview returns a Caveman-compressed project overview
+// covering directory tree, source files, detected technologies, and PHANES_RULES.md.
+func (h *DNAHandlers) HandleReadProjectOverview(ctx context.Context, request mcp.ReadResourceRequest) ([]interface{}, error) {
+	projects, err := h.Store.ListProjects(ctx)
+	if err != nil || len(projects) == 0 {
+		return []interface{}{
+			mcp.TextResourceContents{
+				ResourceContents: mcp.ResourceContents{
+					URI:      request.Params.URI,
+					MIMEType: "text/plain",
+				},
+				Text: "[PHANES CONTEXT] budget=0 tokens=0 detail=overview truncated=false\nNo active project found.",
+			},
+		}, nil
+	}
+
+	proj := projects[0]
+	sourceFiles, _ := h.Store.GetSourceFilesByProject(ctx, h.ProjectID)
+	overview := composeProjectOverview(proj, sourceFiles)
+
+	// Caveman prose compression
+	compressed := dna.CompressWithOptions(overview, dna.Aggressive, h.Compression)
+	body := compressed.Text
+
+	// Token budget with same pattern as formatCompactResult
+	budget := h.contextBudget()
+	const maxHeaderCost = 25
+	payloadBudget := budget - maxHeaderCost
+	if payloadBudget < 1 {
+		payloadBudget = 1
+	}
+
+	bodyTokens := dna.EstimateTokens(body)
+	truncated := false
+	if bodyTokens > payloadBudget {
+		body = dna.TruncateByTokens(body, payloadBudget)
+		bodyTokens = dna.EstimateTokens(body)
+		truncated = true
+	}
+
+	header := fmt.Sprintf(contextHeaderTemplate, budget, bodyTokens, "overview", truncated)
+	return []interface{}{
+		mcp.TextResourceContents{
+			ResourceContents: mcp.ResourceContents{
+				URI:      request.Params.URI,
+				MIMEType: "text/plain",
+			},
+			Text: header + body,
+		},
+	}, nil
+}
+
+// composeProjectOverview assembles the raw project overview from file tree,
+// source files, technologies, and architecture rules.
+func composeProjectOverview(proj *dna.Project, sourceFiles []*dna.SourceFile) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("Project: %s\n", proj.Name))
+	framework := dna.DetectFramework(proj.RootPath)
+	if framework != "" && framework != "Generic Stack" {
+		b.WriteString(fmt.Sprintf("Framework: %s\n", framework))
+	}
+	b.WriteString(fmt.Sprintf("Root: %s\n\n", proj.RootPath))
+
+	// Directory tree
+	b.WriteString("Directory Tree:\n")
+	tree := buildDirTree(proj.RootPath)
+	b.WriteString(tree)
+	b.WriteByte('\n')
+
+	// Source files list
+	b.WriteString(fmt.Sprintf("Source Files (%d):\n", len(sourceFiles)))
+	for _, sf := range sourceFiles {
+		b.WriteString(fmt.Sprintf("  %s\n", sf.Path))
+	}
+	b.WriteByte('\n')
+
+	// Technologies
+	langs := detectLanguages(sourceFiles, proj.RootPath)
+	b.WriteString(fmt.Sprintf("Technologies: %s\n", langs))
+
+	// PHANES_RULES.md
+	rulesText := readPHANESRulesMD(proj.RootPath)
+	if rulesText != "" {
+		b.WriteString("\nArchitecture Rules:\n")
+		b.WriteString(rulesText)
+	}
+
+	return b.String()
+}
+
+// buildDirTree produces a compact indented directory tree for the project root.
+// Hidden directories (dot-prefixed) are skipped.
+func buildDirTree(rootPath string) string {
+	var b strings.Builder
+	_ = filepath.WalkDir(rootPath, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, err := filepath.Rel(rootPath, path)
+		if err != nil || rel == "." {
+			return nil
+		}
+		// Skip hidden dirs and files
+		if strings.HasPrefix(d.Name(), ".") {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		depth := 0
+		for _, ch := range rel {
+			if ch == os.PathSeparator {
+				depth++
+			}
+		}
+		indent := strings.Repeat("  ", depth)
+		mark := "  "
+		if d.IsDir() {
+			mark += "📁"
+		} else {
+			mark += "📄"
+		}
+		b.WriteString(fmt.Sprintf("%s%s %s\n", indent, mark, d.Name()))
+		return nil
+	})
+	return b.String()
+}
+
+// readPHANESRulesMD reads PHANES_RULES.md from the project root, returning
+// its first 20 lines as a compact snippet.
+func readPHANESRulesMD(rootPath string) string {
+	rulesPath := filepath.Join(rootPath, "PHANES_RULES.md")
+	data, err := os.ReadFile(rulesPath)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(data), "\n")
+	if len(lines) > 20 {
+		lines = append(lines[:20], "… (truncated)")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// detectLanguages identifies programming languages from source file extensions
+// and config files. Returns a compact comma-separated string.
+func detectLanguages(sourceFiles []*dna.SourceFile, rootPath string) string {
+	seen := make(map[string]bool)
+	var langs []string
+
+	// Framework-level detection
+	framework := dna.DetectFramework(rootPath)
+	if framework != "" && framework != "Generic Stack" {
+		// Framework implies language
+		switch framework {
+		case "Go":
+			seen["Go"] = true
+		case "Spring Boot", "Java Maven", "Java Gradle":
+			seen["Java"] = true
+		case "NestJS", "Next.js", "React", "Angular":
+			seen["TypeScript"] = true
+		case "Node.js (Generic)":
+			seen["JavaScript"] = true
+		}
+	} else {
+		// No framework detected, check for go.mod directly
+		if _, err := os.Stat(filepath.Join(rootPath, "go.mod")); err == nil {
+			seen["Go"] = true
+		}
+		if _, err := os.Stat(filepath.Join(rootPath, "Cargo.toml")); err == nil {
+			seen["Rust"] = true
+		}
+		if _, err := os.Stat(filepath.Join(rootPath, "package.json")); err == nil {
+			seen["JavaScript"] = true
+		}
+		if _, err := os.Stat(filepath.Join(rootPath, "pom.xml")); err == nil {
+			seen["Java"] = true
+		}
+	}
+
+	// Detect from source file extensions
+	extLang := map[string]string{
+		".go":    "Go",
+		".java":  "Java",
+		".kt":    "Kotlin",
+		".py":    "Python",
+		".ts":    "TypeScript",
+		".tsx":   "TypeScript",
+		".js":    "JavaScript",
+		".jsx":   "JavaScript",
+		".rs":    "Rust",
+		".rb":    "Ruby",
+		".php":   "PHP",
+		".swift": "Swift",
+		".c":     "C",
+		".cpp":   "C++",
+		".cs":    "C#",
+	}
+
+	for _, sf := range sourceFiles {
+		ext := filepath.Ext(sf.Path)
+		if lang, ok := extLang[ext]; ok {
+			if !seen[lang] {
+				seen[lang] = true
+			}
+		}
+	}
+
+	for lang := range seen {
+		langs = append(langs, lang)
+	}
+	sort.Strings(langs)
+
+	if len(langs) == 0 {
+		return "Unknown"
+	}
+	return strings.Join(langs, ", ")
 }
 
 func (h *DNAHandlers) HandleRecordArchitecturalDecision(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
