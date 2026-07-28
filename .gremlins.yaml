@@ -1,0 +1,31 @@
+# Gremlins mutation testing engine configuration — Phanes DNA
+#
+# Gremlins is used ONLY as the mutation ENGINE. The pass/fail verdict is
+# computed by scripts/mutation-gate.sh from the JSON report, because the
+# built-in thresholds are unreliable in v0.6.0:
+#
+#   - threshold.efficacy fails when the score EQUALS the threshold
+#     (efficacy: 100 with a real 100.00% exits 10, "below efficacy-threshold").
+#   - threshold.mcover does not block at all (mcover: 90 with a real 58.62%
+#     exits 0).
+#   - Both are silently ignored when passed as CLI flags; only this file is
+#     honored. A gate configured via --threshold-efficacy is a no-op.
+#
+# Verified on gremlins v0.6.0, 2026-07-27.
+
+unleash:
+  # WITHOUT THIS, RESULTS ARE MEANINGLESS. Gremlins derives each mutant's
+  # timeout from the baseline suite duration. internal/dna runs in ~50ms, so
+  # the default budget lands below the recompilation time and EVERY mutant is
+  # reported as TIMED OUT: measured 178 timed out, 0 killed, 0 lived,
+  # "Test efficacy: 0.00%".
+  #
+  # Calibration on internal/dna (178 runnable mutants):
+  #   default →   0 killed,   0 lived, 178 timed out  (invalid)
+  #        20 →  64 killed,  24 lived,  90 timed out  (34s, still noisy)
+  #        60 → 118 killed,  52 lived,   8 timed out  (41s, converged)
+  #       120 → 118 killed,  52 lived,   8 timed out  (46s, identical)
+  #
+  # The result converges at 60; the remaining 8 timeouts are genuine infinite
+  # loops from mutated loop conditions, not miscalibration.
+  timeout-coefficient: 60

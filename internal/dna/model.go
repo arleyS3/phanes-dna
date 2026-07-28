@@ -146,8 +146,21 @@ type GraphCompactEdge struct {
 
 // Violation represents a single rule breach found during review.
 type Violation struct {
-	Rule     string
-	Severity string
-	Location string
-	Message  string
+	ID                int                `json:"id,omitempty"`
+	Rule              string             `json:"type"`
+	Severity          string             `json:"severity"`
+	Location          string             `json:"file"`
+	Message           string             `json:"recommendation"`
+	Line              int                `json:"line,omitempty"`
+	Function          string             `json:"function,omitempty"`
+	Lines             []int              `json:"lines,omitempty"`
+	Limit             int                `json:"limit,omitempty"`
+	Actual            int                `json:"actual,omitempty"`
+	SuggestedFix      string             `json:"suggested_fix,omitempty"`
+	ExtractCandidates []ExtractCandidate `json:"extract_candidates,omitempty"`
+}
+
+type ExtractCandidate struct {
+	Name  string `json:"name"`
+	Lines []int  `json:"lines"`
 }

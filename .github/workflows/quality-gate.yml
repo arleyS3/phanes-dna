@@ -1,0 +1,289 @@
+name: Quality Gate
+
+# The authoritative, non-bypassable gate. Git hooks give fast local feedback but
+# can always be skipped with `git commit --no-verify`; this workflow cannot.
+#
+# Two independent jobs run in parallel so total wall-clock time is the slower of
+# the two rather than their sum. Both are intended to be required checks.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene, Build & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # The coverage gate diffs against the base ref, which must exist locally.
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # Single source of truth for the toolchain version.
+          go-version-file: go.mod
+          cache: true
+
+      # Ring 1: hygiene. Fails on any unformatted file, listing them so the fix
+      # is obvious. Mirrors the pre-commit hook's gofmt ring.
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::These files are not gofmt-formatted. Run 'gofmt -w .':"
+            echo "$unformatted"
+            exit 1
+          fi
+          echo "All files are gofmt-clean."
+
+      - name: Static analysis (go vet)
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      # Ring 2: the suite under the race detector. Measured at 11.17s cold on
+      # this repository, which is why the hooks only pay this cost on pre-push.
+      - name: Test with race detector and coverage
+        run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
+
+      # Ring 4 — total ratchet plus differential coverage.
+      #
+      # This is the gate that catches new code shipped with no tests, which Ring
+      # 5 structurally cannot: gremlins is coverage-guided, so mutants on
+      # untested lines are skipped and can never survive.
+      - name: Coverage gate
+        shell: bash
+        env:
+          COVERAGE_EVAL_ONLY: "1"
+          COVERAGE_PROFILE: coverage.out
+        run: |
+          if [ -n "${{ github.base_ref }}" ]; then
+            base="origin/${{ github.base_ref }}"
+          else
+            base="HEAD~1"
+          fi
+          sh scripts/coverage-gate.sh "$base" | tee coverage-gate.out
+          {
+            echo "### Coverage Gate (Ring 4)"
+            echo ""
+            echo '```'
+            cat coverage-gate.out
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Reported, not enforced beyond the ratchet above.
+      - name: Report coverage
+        run: |
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')
+          echo "Total coverage: $total"
+          {
+            echo "### Coverage"
+            echo ""
+            echo "Total: **$total**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-profile
+          path: coverage.out
+          retention-days: 14
+
+  architecture:
+    name: Architecture Governance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Phanes DNA
+        run: go build -o phanes-dna ./cmd/phanes-dna
+
+      # review --ci needs an indexed store, so analyze must run first.
+      - name: Index project AST
+        run: ./phanes-dna analyze .
+
+      # review --ci exits non-zero for ANY violation and does not distinguish
+      # layer violations from code-health findings. The two are governed
+      # differently on purpose:
+      #
+      #   - Architecture (layer) violations: ZERO TOLERANCE. There are none
+      #     today, so any new one is a real regression.
+      #   - Code health: RATCHET. 155 pre-existing findings are accepted as the
+      #     ceiling and may only shrink. A day-one-red gate gets disabled;
+      #     a ratchet gets respected.
+      - name: Architecture review with quality ratchet
+        # Explicit shell: the ratchet uses pipefail, which is a bash builtin.
+        # Not relying on the runner's default shell.
+        shell: bash
+        run: |
+          set -o pipefail
+          . .phanes/quality-baseline.env
+
+          # review --ci exits 1 whenever violations exist; capture instead of aborting.
+          set +e
+          ./phanes-dna review --ci > review.out 2>&1
+          set -e
+          cat review.out
+
+          code_health=$(grep -c 'title=code-health' review.out || true)
+          architecture=$(grep '::error' review.out | grep -vc 'title=code-health' || true)
+
+          echo "Architecture violations: $architecture (allowed: $ARCHITECTURE_BASELINE)"
+          echo "Code-health findings:    $code_health (ceiling: $CODE_HEALTH_BASELINE)"
+
+          {
+            echo "### Architecture Governance"
+            echo ""
+            echo "| Gate | Found | Limit | Policy |"
+            echo "|---|---|---|---|"
+            echo "| Architecture (layers) | $architecture | $ARCHITECTURE_BASELINE | zero tolerance |"
+            echo "| Code health | $code_health | $CODE_HEALTH_BASELINE | ratchet (may only shrink) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+
+          if [ "$architecture" -gt "$ARCHITECTURE_BASELINE" ]; then
+            echo "::error::$architecture architecture violation(s) found; the limit is $ARCHITECTURE_BASELINE. Layer boundaries are non-negotiable."
+            failed=1
+          fi
+
+          if [ "$code_health" -gt "$CODE_HEALTH_BASELINE" ]; then
+            echo "::error::Code-health findings grew from $CODE_HEALTH_BASELINE to $code_health. Fix the new findings, or refactor elsewhere to stay under the ceiling."
+            failed=1
+          fi
+
+          if [ "$code_health" -lt "$CODE_HEALTH_BASELINE" ]; then
+            echo "::notice::Code-health findings dropped to $code_health. Please tighten CODE_HEALTH_BASELINE in .phanes/quality-baseline.env so the ratchet keeps its grip."
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "🎉 Findings dropped to **$code_health**. Lower \`CODE_HEALTH_BASELINE\` to lock in the win." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          exit $failed
+
+      - name: Run architecture rule fixtures
+        run: |
+          if [ -f .phanes/rules_test.yaml ]; then
+            ./phanes-dna test-rules
+          else
+            echo "No .phanes/rules_test.yaml present; skipping rule fixtures."
+          fi
+
+  # Ring 5 — mutation testing, scoped to the diff.
+  #
+  # Separate job because it needs the full git history (fetch-depth: 0) and the
+  # gremlins binary, neither of which the other jobs require. Runs in parallel,
+  # so it does not extend the critical path.
+  #
+  # Coverage proves a line ran; mutation proves a test would NOTICE if that line
+  # changed behavior. This is the gate that catches tests written to pass rather
+  # than to verify — the structural risk when the same author writes both the
+  # code and its test.
+  mutation:
+    name: Mutation Testing (diff)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # The diff base must exist locally for gremlins --diff to resolve it.
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Pinned deliberately: gremlins is 0.x.x and states it does not guarantee
+      # backward compatibility across minor releases.
+      - name: Install gremlins
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
+
+      - name: Resolve diff base
+        id: base
+        shell: bash
+        run: |
+          if [ -n "${{ github.base_ref }}" ]; then
+            # Pull request: compare against the target branch.
+            echo "ref=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
+          else
+            # Push: compare against the previous commit on this branch.
+            echo "ref=HEAD~1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mutation gate
+        env:
+          GREMLINS_BIN: gremlins
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          sh scripts/mutation-gate.sh "${{ steps.base.outputs.ref }}" | tee mutation.out
+          {
+            echo "### Mutation Testing (Ring 5)"
+            echo ""
+            echo '```'
+            grep -E "mutation gate|survived" mutation.out || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report
+          path: .phanes/mutation-report.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Ring 6 — invariant fuzzing.
+  #
+  # The seed corpus already runs inside the `hygiene` job as part of `go test`.
+  # This job spends bounded time SEARCHING for new counterexamples, which is a
+  # different activity and does not belong on the critical path.
+  fuzz:
+    name: Invariant Fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Fuzz gate
+        run: sh scripts/fuzz-gate.sh "${FUZZ_SECONDS:-20}"
+
+      # A counterexample is only useful if it survives the run: Go writes it
+      # under testdata/fuzz, and committing it turns it into a permanent
+      # regression test.
+      - name: Upload counterexamples
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-counterexamples
+          path: "**/testdata/fuzz/**"
+          retention-days: 30
+          if-no-files-found: ignore

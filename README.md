@@ -63,6 +63,42 @@ Uses `max(ceil(runes/4), words)` — stable, reproducible, and independent of an
 
 Install pre-commit & pre-push hooks (`phanes-dna hooks install`) to block architectural violations in milliseconds. Validates commit messages against Conventional Commits specification.
 
+The hooks are **fail-closed**: they block by default and the decision never depends on an environment variable an AI agent could unset. They run quality rings by stack — for Go: `gofmt`, `go vet`, `go build`, `go test` (pre-push adds `-race`) — and skip cleanly when no `go.mod` is present. Layer violations block with zero tolerance; code-health findings are reported as warnings, with their ceiling enforced by the CI ratchet. A one-off bypass is available via `PHANES_ALLOW_UNSAFE_COMMIT=1` and is recorded in `.phanes/bypass.log`.
+
+### Quality Rings
+
+Gates are ordered by cost, so the cheap ones run on every commit and the expensive ones only where the cost amortizes.
+
+| Ring | Gate | pre-commit | pre-push | CI |
+|---|---|---|---|---|
+| 1 | `gofmt`, `go vet`, `go build` | ✅ | ✅ | ✅ |
+| 2 | `go test` (`-race` on push/CI) | ✅ | ✅ | ✅ |
+| 3 | Layer violations (zero tolerance) | ✅ | ✅ | ✅ |
+| 3 | Code health (ratchet) | warn | warn | ✅ |
+| 4 | Coverage: total ratchet + diff coverage | — | ✅ | ✅ |
+| 5 | Mutation testing, diff-scoped | — | ✅ | ✅ |
+| 6 | Invariant fuzzing | seeds | seeds | ✅ |
+
+**Ratchets, not targets.** Existing debt is accepted as the ceiling and may only shrink, recorded in `.phanes/quality-baseline.env`. A gate that fails on day one gets disabled or has its thresholds quietly lowered; a ratchet gets respected.
+
+**Ring 4 vs Ring 5** answer different questions, and neither replaces the other:
+
+- Ring 4 (coverage) asks *do tests exist for this change?* The per-file check matters because the aggregate diff percentage dilutes: an untested 8-statement function inside a 178-statement diff still scores 92%.
+- Ring 5 (mutation) asks *would those tests notice if the behavior changed?* It mutates the code and requires the suite to fail. A surviving mutant is a change no test detects — the failure mode of a test written by the same author as the code.
+- Ring 5 **cannot** catch untested code: the engine is coverage-guided, so mutants on uncovered lines are skipped and can never survive. That gap is exactly what Ring 4 covers.
+
+Ring 5 requires the mutation engine, pinned because it is pre-1.0:
+
+```bash
+go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
+```
+
+Both gates skip cleanly when their tooling or `go.mod` is absent, so a fresh clone is never blocked by a missing optional dependency.
+
+**Ring 6 (fuzzing)** states invariants instead of examples: the token ceiling is never exceeded for any input, the prune ladder is monotonic, and a sandbox path never escapes the project root. Fuzz targets double as ordinary unit tests over their seed corpus, so a violated invariant fails `go test` even without `-fuzz`; CI additionally spends bounded time searching for new counterexamples.
+
+Measured on `internal/dna`, properties and targeted tests are not interchangeable. Adding six property tests moved mutation efficacy from 69.41% to 70.35%. Adding targeted assertions moved it to 86.71%. A mutant can change internal behavior while still satisfying an invariant, so properties cannot detect it — they guard contract-level guarantees across an input space, while targeted tests guard branch behavior.
+
 ### Predictable Context Telepathy
 
 When the file watcher detects changes, it re-indexes the affected file and pre-warms a predicted context bundle. MCP agents can hot-read the latest bundle through a dedicated resource endpoint.
@@ -199,6 +235,7 @@ Once connected, agents can call:
 | `PHANES_DB_PATH` | `phanes.db` | Path to the SQLite database |
 | `PHANES_CONTEXT_BUDGET` | `800` | Hard token ceiling for `get_project_dna` responses |
 | `PHANES_WATCHER_MODE` | `fsnotify` (auto-detects watchman) | File watcher mode: `fsnotify`, `watchman`, or `git` |
+| `PHANES_ALLOW_UNSAFE_COMMIT` | unset | Set to `1` for a one-off bypass of a failing Git hook gate. Every bypass is appended to `.phanes/bypass.log`, and CI still rejects the violation. |
 
 ---
 

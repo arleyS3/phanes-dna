@@ -52,6 +52,15 @@ func ServeStdio(st *store.Store, projectID int64) error {
 // ServeStdioWithOptions starts an MCP stdio server whose tools share timeout,
 // rate-limit and tracing middleware.
 func ServeStdioWithOptions(st *store.Store, projectID int64, options ServerOptions) error {
+	return server.ServeStdio(buildServer(st, projectID, options))
+}
+
+// buildServer assembles the MCP server: option defaults, instrumented tools and
+// resources. It is separate from ServeStdioWithOptions so that startup can be
+// tested without attaching to stdio — registration panics (a resource added to a
+// server lacking resource capabilities, for one) are otherwise only discovered
+// by running the binary.
+func buildServer(st *store.Store, projectID int64, options ServerOptions) *server.MCPServer {
 	if options.Timeout <= 0 {
 		options.Timeout = 30 * time.Second
 	}
@@ -68,7 +77,15 @@ func ServeStdioWithOptions(st *store.Store, projectID int64, options ServerOptio
 		options.Compression.Language = "en"
 	}
 
-	s := server.NewMCPServer("phanes-dna", "0.1.0")
+	s := server.NewMCPServer(
+		"phanes-dna",
+		"0.1.0",
+		// Required before AddResource: mcp-go panics with "Resource
+		// capabilities not enabled" otherwise, which crashed `serve` on startup.
+		// Args are (subscribe, listChanged): the telepathy bundle is polled on
+		// demand, so neither is advertised.
+		server.WithResourceCapabilities(false, false),
+	)
 	handlers := NewDNAHandlersWithOptions(st, projectID, HandlerOptions{ContextBudget: options.ContextBudget, Compression: options.Compression, Metrics: options.Metrics})
 	limiter := &rateLimiter{limit: options.RateLimitPerMinute}
 	instrument := func(name string, handler toolHandler) toolHandler {
@@ -115,10 +132,12 @@ func ServeStdioWithOptions(st *store.Store, projectID int64, options ServerOptio
 	s.AddTool(toolRestoreCheckpoint, instrument("restore_checkpoint", handlers.HandleRestoreCheckpoint))
 	toolListCheckpoints := mcp.NewTool("list_checkpoints", mcp.WithDescription("List all saved checkpoints/snapshots of the project state"))
 	s.AddTool(toolListCheckpoints, instrument("list_checkpoints", handlers.HandleListCheckpoints))
+	toolAutofix := mcp.NewTool("autofix_violations", mcp.WithDescription("Generate ready-to-apply patches for architectural or code health violations"), mcp.WithString("scope", mcp.Required(), mcp.Description("Scope of violations to fix: 'staged', 'file:path/to/file.go', or 'violation_ids: [1, 2]'")))
+	s.AddTool(toolAutofix, instrument("autofix_violations", handlers.HandleAutofixViolations))
 
 	resTelepathy := mcp.NewResource("telepathy://context", "Latest Predictive Context", mcp.WithMIMEType("text/plain"), mcp.WithResourceDescription("Returns the pre-warmed Caveman bundle of the class/struct most likely to be queried next based on real-time editor mutations"))
 	s.AddResource(resTelepathy, handlers.HandleReadTelepathyContext)
-	return server.ServeStdio(s)
+	return s
 }
 
 func instrumentTool(name string, handler toolHandler, limiter *rateLimiter, timeout time.Duration) toolHandler {
