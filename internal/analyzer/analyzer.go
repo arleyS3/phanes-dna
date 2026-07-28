@@ -82,4 +82,3 @@ func applyCriticalTags(sf *dna.SourceFile, path string) {
 		}
 	}
 }
-

@@ -233,4 +233,3 @@ func isRelevant(line string, keywords []string) bool {
 	}
 	return false
 }
-

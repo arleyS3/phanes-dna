@@ -273,7 +273,6 @@ func (w *Watcher) shouldIgnore(path string) bool {
 	return false
 }
 
-
 // IncrementalIndex parses a single file, deletes its old database records,
 // inserts its updated AST/chunks, rebuilds the project semantic graph,
 // and regenerates the predictive context bundle.

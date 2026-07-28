@@ -37,18 +37,18 @@ type onBoardResponse struct {
 	Summary *onBoardSummary `json:"summary,omitempty"`
 
 	// Populated when status = "needs_setup"
-	Detected          *onBoardDetected  `json:"detected,omitempty"`
-	Architecture      *onBoardArchBlock `json:"architecture,omitempty"`
-	LanguageOptions   []onBoardChoice   `json:"language_options,omitempty"`
-	CommitOptions     []onBoardChoice   `json:"commit_options,omitempty"`
-	CodeHealthDefaults map[string]int   `json:"code_health_defaults,omitempty"`
+	Detected           *onBoardDetected  `json:"detected,omitempty"`
+	Architecture       *onBoardArchBlock `json:"architecture,omitempty"`
+	LanguageOptions    []onBoardChoice   `json:"language_options,omitempty"`
+	CommitOptions      []onBoardChoice   `json:"commit_options,omitempty"`
+	CodeHealthDefaults map[string]int    `json:"code_health_defaults,omitempty"`
 }
 
 type onBoardSummary struct {
-	Architecture string            `json:"architecture"`
-	Language     string            `json:"language"`
-	Commits      string            `json:"commits"`
-	CodeHealth   map[string]int    `json:"code_health"`
+	Architecture string         `json:"architecture"`
+	Language     string         `json:"language"`
+	Commits      string         `json:"commits"`
+	CodeHealth   map[string]int `json:"code_health"`
 }
 
 type onBoardDetected struct {
@@ -82,9 +82,9 @@ func (h *DNAHandlers) HandleOnboardRules(ctx context.Context, request mcp.CallTo
 				Framework: dna.DetectFramework("."),
 				Language:  dna.DetectLanguage(),
 			},
-			Architecture:      buildPresets(dna.DetectFramework(".")),
-			LanguageOptions:   buildLanguageOptions(),
-			CommitOptions:     buildCommitOptions(),
+			Architecture:       buildPresets(dna.DetectFramework(".")),
+			LanguageOptions:    buildLanguageOptions(),
+			CommitOptions:      buildCommitOptions(),
 			CodeHealthDefaults: buildCodeHealthDefaults(),
 		})), nil
 	}
@@ -101,9 +101,9 @@ func (h *DNAHandlers) HandleOnboardRules(ctx context.Context, request mcp.CallTo
 				Framework: dna.DetectFramework(rootPath),
 				Language:  dna.DetectLanguage(),
 			},
-			Architecture:      buildPresets(dna.DetectFramework(rootPath)),
-			LanguageOptions:   buildLanguageOptions(),
-			CommitOptions:     buildCommitOptions(),
+			Architecture:       buildPresets(dna.DetectFramework(rootPath)),
+			LanguageOptions:    buildLanguageOptions(),
+			CommitOptions:      buildCommitOptions(),
 			CodeHealthDefaults: buildCodeHealthDefaults(),
 		})), nil
 	}
@@ -193,9 +193,9 @@ func buildCommitOptions() []onBoardChoice {
 
 func buildCodeHealthDefaults() map[string]int {
 	return map[string]int{
-		"max_function_lines":     50,
-		"max_functions_per_file": 20,
-		"max_nesting_depth":      4,
+		"max_function_lines":      50,
+		"max_functions_per_file":  20,
+		"max_nesting_depth":       4,
 		"max_params_per_function": 5,
 	}
 }
