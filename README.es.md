@@ -63,6 +63,42 @@ Usa `max(ceil(runes/4), words)` — estable, reproducible, independiente de cual
 
 Instala hooks pre-commit y pre-push (`phanes-dna hooks install`) para bloquear violaciones arquitectónicas en milisegundos. Valida mensajes de commit contra Conventional Commits.
 
+Los hooks son **fail-closed**: bloquean por defecto y la decisión nunca depende de una variable de entorno que un agente de IA pueda desactivar. Ejecutan anillos de calidad según el stack — para Go: `gofmt`, `go vet`, `go build`, `go test` (pre-push agrega `-race`) — y se saltean limpiamente cuando no hay `go.mod`. Las violaciones de capas bloquean con tolerancia cero; los hallazgos de code-health se reportan como advertencias y su techo lo controla el trinquete de CI. Existe un bypass de única vez con `PHANES_ALLOW_UNSAFE_COMMIT=1`, que queda registrado en `.phanes/bypass.log`.
+
+### Anillos de calidad
+
+Los gates están ordenados por costo: los baratos corren en cada commit y los caros solo donde el costo se amortiza.
+
+| Anillo | Gate | pre-commit | pre-push | CI |
+|---|---|---|---|---|
+| 1 | `gofmt`, `go vet`, `go build` | ✅ | ✅ | ✅ |
+| 2 | `go test` (`-race` en push/CI) | ✅ | ✅ | ✅ |
+| 3 | Violaciones de capas (tolerancia cero) | ✅ | ✅ | ✅ |
+| 3 | Code health (trinquete) | aviso | aviso | ✅ |
+| 4 | Cobertura: trinquete total + cobertura del diff | — | ✅ | ✅ |
+| 5 | Pruebas de mutación, acotadas al diff | — | ✅ | ✅ |
+| 6 | Fuzzing de invariantes | semillas | semillas | ✅ |
+
+**Trinquetes, no objetivos.** La deuda existente se acepta como techo y solo puede bajar; queda registrada en `.phanes/quality-baseline.env`. Un gate que falla el día uno termina desactivado o con los umbrales bajados en silencio; un trinquete se respeta.
+
+**Anillo 4 y anillo 5** responden preguntas distintas y ninguno reemplaza al otro:
+
+- El anillo 4 (cobertura) pregunta *¿existen tests para este cambio?* El chequeo por archivo importa porque el porcentaje agregado del diff se diluye: una función de 8 sentencias sin tests dentro de un diff de 178 sentencias todavía puntúa 92%.
+- El anillo 5 (mutación) pregunta *¿esos tests se darían cuenta si cambiara el comportamiento?* Muta el código y exige que la suite falle. Un mutante que sobrevive es un cambio que ningún test detecta — el modo de falla típico de un test escrito por el mismo autor que el código.
+- El anillo 5 **no puede** detectar código sin tests: el motor es coverage-guided, así que los mutantes sobre líneas sin cobertura se saltean y nunca pueden sobrevivir. Ese hueco lo cubre exactamente el anillo 4.
+
+El anillo 5 requiere el motor de mutación, con versión fijada porque es pre-1.0:
+
+```bash
+go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
+```
+
+Ambos gates se saltean limpiamente cuando falta su herramienta o `go.mod`, así que un clon nuevo nunca queda bloqueado por una dependencia opcional ausente.
+
+**El anillo 6 (fuzzing)** enuncia invariantes en lugar de ejemplos: el techo de tokens nunca se excede para ninguna entrada, la escalera de prune es monótona, y una ruta del sandbox nunca escapa de la raíz del proyecto. Los targets de fuzz funcionan además como tests unitarios comunes sobre su corpus semilla, así que un invariante violado hace fallar `go test` incluso sin `-fuzz`; CI además dedica un tiempo acotado a buscar nuevos contraejemplos.
+
+Medido en `internal/dna`, las propiedades y los tests dirigidos no son intercambiables. Agregar seis property tests movió la eficacia de mutación de 69.41% a 70.35%. Agregar aserciones dirigidas la llevó a 86.71%. Un mutante puede cambiar el comportamiento interno sin violar el invariante, así que las propiedades no lo detectan: ellas cuidan garantías de contrato sobre un espacio de entradas, mientras los tests dirigidos cuidan el comportamiento de cada rama.
+
 ### Telepatía Predictiva de Contexto
 
 Cuando el watcher detecta cambios, re-indexa el archivo afectado y pre-calienta un bundle de contexto predictivo. Los agentes MCP pueden leerlo al instante a través de un recurso dedicado.
@@ -197,6 +233,7 @@ Agregá esto a la configuración MCP de tu agente:
 | `PHANES_DB_PATH` | `phanes.db` | Ruta a la base de datos SQLite |
 | `PHANES_CONTEXT_BUDGET` | `800` | Techo duro de tokens para respuestas de `get_project_dna` |
 | `PHANES_WATCHER_MODE` | `fsnotify` (auto-detecta watchman) | Modo del file watcher: `fsnotify`, `watchman` o `git` |
+| `PHANES_ALLOW_UNSAFE_COMMIT` | sin definir | Poné `1` para saltear por única vez un gate de hook que falla. Cada bypass se registra en `.phanes/bypass.log`, y CI sigue rechazando la violación. |
 
 ---
 
